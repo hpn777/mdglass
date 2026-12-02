@@ -18,7 +18,7 @@ Download from the [latest release](https://github.com/hpn777/mdglass/releases/la
 sudo apt install ./mdglass_*_amd64.deb       # Ubuntu 22.04+ / Debian 12+; the
                                              # --gui window wants GTK 4.12+
                                              # (Ubuntu 23.10+, Debian 13+)
-flatpak install --user ./mdglass-*.flatpak   # any distro, GNOME window included
+flatpak install --user ./mdglass.flatpak     # any distro, GNOME window included
 ```
 
 Or from source:
@@ -55,7 +55,7 @@ See `man mdglass` for all options.
 
 ## Printing and PDF export
 
-In the window, use **Print…** (`Ctrl+P`) or **Export as PDF…** from the menu.
+In the window, use **Print…** (`Ctrl+P`) or **Export PDF…** from the menu.
 Printing uses the selected printer's page geometry, not the window width or zoom.
 Both actions offer paper, font, margin, table and diagram layout controls;
 preferences persist for the current window session.
@@ -76,7 +76,9 @@ fitting versus column bands; bands repeat the first identifier column unless
 `--no-repeat-first-column` is set. Box-drawing tables inside code fences remain
 code, not semantic tables.
 
-Diagrams use the built-in engines, never an external renderer. Use
+Print and PDF diagrams use the built-in engines, never an external renderer
+(the GNOME preview window may optionally use an installed `mmdr` binary as a
+fallback for diagram types the built-in renderer cannot parse). Use
 `--diagram-mode auto|fit|tile` and `--overlap 12` for oversized diagrams.
 Tiling preserves geometry with overlap and continuation labels; it cannot
 guarantee semantic breaks between diagram nodes. `--no-diagrams` exports

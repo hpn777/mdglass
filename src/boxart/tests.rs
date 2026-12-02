@@ -9,7 +9,10 @@
 //! illegible ones must keep refusing. `MDGLASS_BOXART_DUMP=/dir` writes each
 //! fixture's art for eyeballing.
 
-use super::{clear_cache, frame_riders, probe, run_along, terminal_ascii, Outcome, MAX_ROWS};
+use super::{
+    clear_cache, engine, frame_riders, insert_layout, next_warm, probe, raster, run_along,
+    sane_geometry, terminal_ascii, with_quiet_panic, Outcome, MAX_ROWS, V_DEFAULT,
+};
 use crate::ansi::visible_width;
 
 // NB: one edge per line on purpose: the crate's parser mis-tokenizes chained
@@ -783,17 +786,20 @@ fn labels_never_float_below_their_arrow() {
             if let Some(art) = terminal_ascii(src, cols, false) {
                 // if it draws at all, no label row may sit below the
                 // arrow it belongs to: every label has its arrow beneath
-                for y in 1..art.len() {
-                    if let Some(l) = art.get(y) {
-                        for m in 1..=5 {
-                            let lbl = format!("m0{m}");
-                            if l.contains(&lbl) && !art[y - 1].contains(['\u{25ba}', '\u{25c4}']) {
-                                continue;
-                            }
+                for y in 0..art.len() {
+                    let l = &art[y];
+                    for m in 1..=5 {
+                        let lbl = format!("m0{m}");
+                        if l.contains(&lbl) {
+                            let below = art.get(y + 1).is_some_and(|r| r.contains(['\u{25ba}', '\u{25c4}']));
+                            assert!(
+                                below || l.contains(['\u{25ba}', '\u{25c4}']),
+                                "label {lbl} floated without its arrow beneath:\n{}",
+                                art.join("\n")
+                            );
                         }
                     }
                 }
-                let _ = art;
             }
         }
     }
@@ -1775,6 +1781,49 @@ fn measure_kind_caps() {
     // the cap refusal itself stays cheap: one node over is a quick no
     let over = flow(41);
     let t = Instant::now();
-    assert!(!terminal_ascii(&over, 220, false).is_some());
+    assert!(terminal_ascii(&over, 220, false).is_none());
     println!("CAP flow41-over cols=220 refused {:?}", t.elapsed());
+}
+
+#[test]
+fn with_quiet_panic_catches_panics_and_plain_nested_sequence_works() {
+    let caught: Option<()> = with_quiet_panic(|| panic!("synthetic panic"));
+    assert!(caught.is_none());
+
+    let nested = "sequenceDiagram\n  participant A\n  participant B\n  loop Outer\n    opt Inner\n      A->>+B: ping\n      B-->>-A: pong\n    end\n  end\n";
+    if let Some(art) = terminal_ascii(nested, 100, true) {
+        assert!(art.iter().all(|r| r.is_ascii()), "non-ASCII in plain nested sequence");
+        let joined = art.join("\n");
+        assert!(joined.contains("ping") && joined.contains("pong"));
+        assert!(joined.contains('!'), "activation bar missing in plain mode");
+    }
+}
+
+#[test]
+fn refused_diagram_does_not_requeue_compact_variant() {
+    clear_cache();
+    let bad = "classDiagram\n  A <|-- B\n";
+    assert_eq!(next_warm(bad, 80, false), Some(V_DEFAULT));
+    let built = engine(bad, V_DEFAULT);
+    assert!(built.is_none());
+    insert_layout(bad, V_DEFAULT, built);
+    // Refusal at V_DEFAULT must not request V_COMPACT.
+    assert_eq!(next_warm(bad, 80, false), None);
+    assert!(matches!(probe(bad, 80, false), Outcome::Source));
+}
+
+#[test]
+fn synthetic_degenerate_sequence_layout_never_panics() {
+    let src = "sequenceDiagram\n  A->>B: hi\n";
+    let mut layout = engine(src, V_DEFAULT).expect("baseline sequence layout");
+    // Empty edge points used to panic at e.points[0].1 before length check.
+    if let Some(e) = layout.edges.first_mut() {
+        e.points.clear();
+    }
+    assert!(raster(src, &layout, 40, 20, false, 80).is_err());
+
+    let mut bad_geom = engine(src, V_DEFAULT).expect("baseline sequence layout");
+    bad_geom.width = f32::NAN;
+    assert!(!sane_geometry(&bad_geom));
+    assert!(raster(src, &bad_geom, 2, 2, false, 80).is_err());
 }

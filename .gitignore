@@ -1,7 +1,15 @@
 /target
 **/*.rs.bk
 /dist
+/pkg
+/vendor
 /.flatpak-builder
 /repo
+*.flatpak
 __pycache__/
 *.log
+/debian/cargo-home
+/debian/mdglass
+/debian/.debhelper
+/debian/files
+/debian/*.substvars

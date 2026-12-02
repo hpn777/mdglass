@@ -1,3 +1,23 @@
+mdglass (0.1.0-13) unstable; urgency=medium
+
+  * Harden terminal rendering and Markdown parsing: sanitize C0/C1 escape
+    sequences in code blocks and OSC-8 links, bound parser recursion and
+    delimiter scanning, fix ATX closing-hash and pager viewport edge cases,
+    and prevent mmdr pipe deadlocks.
+  * Harden GUI FFI and print/PDF engine: replace global mutable App state
+    and Pango default FontMap sharing with thread-local ownership, fix C ABI
+    mismatches, GObject/dialog/worker lifetimes, case-insensitive find, SVG
+    comment/CDATA filtering, Unicode pagination breaks, and gate GUI test
+    hooks out of production release builds.
+  * Modularize the Mermaid box-art engine, catch panics around rasterization,
+    validate geometry for all diagram kinds, and fix plain-ASCII sequence
+    rendering and degenerate layout bounds.
+  * Complete Debian copyright coverage for vendored crates, ship examples in
+    Debian packages, update desktop entries, manpage, installer, Makefile,
+    Flatpak sources, and CI workflows.
+
+ -- Rafal Okninski <hpn777@gmail.com>  Wed, 02 Dec 2026 01:19:00 +0000
+
 mdglass (0.1.0-12) unstable; urgency=medium
 
   * Remove PDF export success popups; show dismissible dialogs only on errors.

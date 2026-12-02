@@ -2,8 +2,8 @@
 Type=Application
 Name=MD Glass (terminal)
 Comment=Terminal markdown viewer with pager
-Exec=x-terminal-emulator -e mdglass %f
+Exec=mdglass %F
 Icon=io.github.hpn777.MdGlass
-Terminal=false
+Terminal=true
 NoDisplay=true
 MimeType=text/markdown;text/x-markdown;

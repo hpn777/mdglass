@@ -170,7 +170,7 @@ fn front_matter_hidden() {
 
 #[test]
 fn wrap_never_breaks_escapes_or_width() {
-    let long = format!("{}{}", "\u{1b}[1;38;5;203m".to_string(), "x".repeat(100));
+    let long = format!("{}{}", "\u{1b}[1;38;5;203m", "x".repeat(100));
     let rows = wrap(&long, 40);
     assert!(rows.len() >= 3);
     for r in &rows {
@@ -351,4 +351,35 @@ fn multiline_html_comment_hidden() {
     let rows = render("a\n\n<!--\nsecret\n-->\n\nb", &cfg_plain());
     assert!(!rows.iter().any(|r| r.contains("secret")));
     assert!(rows.contains(&"b".to_string()));
+}
+
+#[test]
+fn terminal_escape_injection_in_code_and_lang_is_stripped() {
+    let doc = "```rust\x1b]52;c;ZWFzdGVy\x07\nlet x = \"\x1b[31mred\x1b[0m\x1b]0;pwn\x07\u{9b}2J\";\n```\n";
+    let plain = render(doc, &cfg_plain()).join("\n");
+    assert!(!plain.contains('\x1b'), "ESC leaked: {plain:?}");
+    assert!(!plain.contains('\x07'), "BEL leaked: {plain:?}");
+    assert!(!plain.contains('\u{9b}'), "C1 CSI leaked: {plain:?}");
+    assert!(!plain.contains("pwn"), "OSC payload leaked: {plain:?}");
+    let colored = render(doc, &cfg_color()).join("\n");
+    assert!(!colored.contains("]52;"), "OSC 52 leaked in color mode");
+    assert!(!colored.contains("]0;pwn"), "OSC 0 leaked in color mode");
+}
+
+#[test]
+fn ref_defs_inside_fenced_code_are_ignored_and_atx_csharp_survives() {
+    let doc = "# C#\n\n```\n[secret]: https://evil.example\n```\n\n[secret]\n";
+    let rows = render(doc, &cfg_plain()).join("\n");
+    assert!(rows.contains("# C#"), "C# heading mangled: {rows:?}");
+    assert!(!rows.contains("(https://evil.example)"), "code fence defined ref link: {rows:?}");
+}
+
+#[test]
+fn deep_nesting_and_unmatched_delimiters_stay_safe_and_fast() {
+    let deep_quote = "> ".repeat(200) + "leaf";
+    assert!(!render(&deep_quote, &cfg_plain()).is_empty());
+    let deep_brackets = "[".repeat(500) + "x" + &"](u)".repeat(500);
+    assert!(!render(&deep_brackets, &cfg_plain()).is_empty());
+    let many_stars = "*a ".repeat(2000);
+    assert!(!render(&many_stars, &cfg_plain()).is_empty());
 }

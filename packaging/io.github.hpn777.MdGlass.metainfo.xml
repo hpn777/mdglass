@@ -58,6 +58,14 @@
     <control>pointing</control>
   </supports>
   <releases>
+    <release version="0.1.0-13" date="2026-12-02">
+      <description>
+        <p>Security, stability and packaging hardening release: terminal escape
+        sanitization, parser bounds, thread-local Pango/GTK FFI safety,
+        case-insensitive find, hardened SVG filtering, modularized box-art
+        rendering, and updated Debian/Flatpak packaging.</p>
+      </description>
+    </release>
     <release version="0.1.0-12" date="2026-11-12">
       <description>
         <p>PDF export completes without a success popup, error dialogs have a Close

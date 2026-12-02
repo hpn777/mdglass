@@ -36,18 +36,99 @@ pub fn parse_bytes(bytes: &[u8]) -> Vec<Event> {
 }
 
 /// Non-blocking key pump over the controlling TTY (works even when stdin is piped).
+/// Buffers split escape sequences / UTF-8 chunks briefly so a split arrow key
+/// (`\x1b` then `[B`) is not misread as a bare Esc press.
 struct Input {
     reader: AsyncReader,
     queue: VecDeque<Event>,
+    pending: Vec<u8>,
+    pending_since: Option<std::time::Instant>,
+}
+
+fn trailing_incomplete(buf: &[u8]) -> usize {
+    if buf.is_empty() {
+        return 0;
+    }
+    // Check for an incomplete trailing escape sequence (lone ESC, ESC O, or CSI).
+    if let Some(esc) = buf.iter().rposition(|&b| b == 0x1b) {
+        let tail = &buf[esc..];
+        if tail.len() == 1 {
+            return 1;
+        }
+        if tail[1] == b'[' {
+            // Complete CSI ends with a byte in 0x40..=0x7e after parameters.
+            if !tail[2..].iter().any(|&b| (0x40..=0x7e).contains(&b)) && tail.len() < 16 {
+                return tail.len();
+            }
+        } else if tail[1] == b'O' && tail.len() == 2 {
+            return 2;
+        }
+    }
+    // Check for an incomplete trailing UTF-8 sequence (at most 3 bytes).
+    let n = buf.len();
+    for back in 1..=3.min(n) {
+        let b = buf[n - back];
+        if b & 0b1100_0000 != 0b1000_0000 {
+            let expected = if b < 0x80 {
+                1
+            } else if b & 0b1110_0000 == 0b1100_0000 {
+                2
+            } else if b & 0b1111_0000 == 0b1110_0000 {
+                3
+            } else if b & 0b1111_1000 == 0b1111_0000 {
+                4
+            } else {
+                1
+            };
+            return if back < expected { back } else { 0 };
+        }
+    }
+    0
 }
 
 impl Input {
+    fn new() -> Self {
+        Self {
+            reader: async_stdin(),
+            queue: VecDeque::new(),
+            pending: Vec::new(),
+            pending_since: None,
+        }
+    }
+
+    fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     fn poll(&mut self) -> Option<Event> {
         while self.queue.is_empty() {
             let mut buf = [0u8; 256];
             match self.reader.read(&mut buf) {
-                Ok(0) | Err(_) => return None,
-                Ok(n) => self.queue.extend(parse_bytes(&buf[..n])),
+                Ok(n) if n > 0 => {
+                    self.pending.extend_from_slice(&buf[..n]);
+                    let hold = trailing_incomplete(&self.pending);
+                    let ready = self.pending.len() - hold;
+                    if ready > 0 {
+                        self.queue.extend(parse_bytes(&self.pending[..ready]));
+                        self.pending.drain(..ready);
+                    }
+                    self.pending_since = if self.pending.is_empty() {
+                        None
+                    } else {
+                        Some(std::time::Instant::now())
+                    };
+                }
+                _ => {
+                    if let Some(since) = self.pending_since {
+                        if since.elapsed() >= Duration::from_millis(25) {
+                            let rest = std::mem::take(&mut self.pending);
+                            self.pending_since = None;
+                            self.queue.extend(parse_bytes(&rest));
+                            continue;
+                        }
+                    }
+                    return None;
+                }
             }
         }
         self.queue.pop_front()
@@ -194,7 +275,7 @@ impl Pager {
                     }
                 }
                 if let Some((_, j)) = best {
-                    d.top = j.saturating_sub(old_top - old_i);
+                    d.top = j.saturating_sub(old_i - old_top);
                 }
             }
         }
@@ -501,7 +582,11 @@ impl Pager {
         let left = if let Some((pat, back)) = &self.search {
             format!(" {}{pat}\u{2588}", if *back { '?' } else { '/' })
         } else if let Some(msg) = &self.msg {
-            format!(" {}⚠ {msg}{RESET}{}", sg("1;38;5;221;48;5;236"), sg("38;5;252;48;5;236"))
+            if self.color {
+                format!(" {}⚠ {msg}{RESET}{}", sg("1;38;5;221;48;5;236"), sg("38;5;252;48;5;236"))
+            } else {
+                format!(" ! {msg}")
+            }
         } else {
             let total = d.lines.len();
             let vh = self.vh();
@@ -523,7 +608,11 @@ impl Pager {
         let left = truncate_to(&left, width);
         let gap = width.saturating_sub(visible_width(&left) + visible_width(help));
         let line = if gap >= 2 { format!("{left}{}{help}", " ".repeat(gap)) } else { left };
-        format!("{}{}{RESET}", sg("38;5;252;48;5;236"), pad_to(&line, width))
+        if self.color {
+            format!("{}{}{RESET}", sg("38;5;252;48;5;236"), pad_to(&line, width))
+        } else {
+            pad_to(&line, width)
+        }
     }
 }
 
@@ -573,9 +662,10 @@ pub fn run(files: &[(String, String)], color: bool, urls: bool, diagrams: bool) 
     let mut out = io::stdout().into_raw_mode()?;
     out.write_all(b"\x1b[?1049h\x1b[?25l")?;
     let _screen = AltScreen;
-    let mut input = Input { reader: async_stdin(), queue: VecDeque::new() };
+    let mut input = Input::new();
     let mut size = (w, h);
     let mut dirty = true;
+    let mut last_activity = std::time::Instant::now();
     loop {
         if dirty {
             out.write_all(pager.frame().as_bytes())?;
@@ -587,14 +677,18 @@ pub fn run(files: &[(String, String)], color: bool, urls: bool, diagrams: bool) 
                 if !pager.key(k) {
                     return Ok(());
                 }
+                last_activity = std::time::Instant::now();
                 dirty = true;
             }
-            Some(_) => {}
+            Some(_) => {
+                last_activity = std::time::Instant::now();
+            }
             None => {
                 if let Ok(now) = termion::terminal_size() {
                     if now != size {
                         size = now;
                         pager.resize(now.0 as usize, now.1 as usize);
+                        last_activity = std::time::Instant::now();
                         dirty = true;
                     }
                 }
@@ -602,9 +696,14 @@ pub fn run(files: &[(String, String)], color: bool, urls: bool, diagrams: bool) 
                 // next job; the worker computes, this loop stays responsive
                 // (this also runs on ticks that resized)
                 if pager.warm_tick() {
+                    last_activity = std::time::Instant::now();
                     dirty = true;
                 }
-                sleep(Duration::from_millis(15));
+                let busy = input.has_pending()
+                    || !pager.warm_q.is_empty()
+                    || !pager.inflight.is_empty()
+                    || last_activity.elapsed() < Duration::from_secs(1);
+                sleep(Duration::from_millis(if busy { 15 } else { 40 }));
             }
         }
     }

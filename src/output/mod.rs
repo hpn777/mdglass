@@ -157,8 +157,9 @@ impl PrintJob {
         &self.plan.warnings
     }
 
-    /// `cairo` must be a live Cairo context, used on its owning thread.
-    pub fn draw_page(&self, index: usize, cairo: *mut c_void) -> Result<(), String> {
+    /// # Safety
+    /// `cairo` must be null or a valid, live Cairo context used on its owning thread.
+    pub unsafe fn draw_page(&self, index: usize, cairo: *mut c_void) -> Result<(), String> {
         check_cancelled(&self.cancel)?;
         if cairo.is_null() {
             return Err("print backend returned no drawing context".into());
@@ -168,49 +169,53 @@ impl PrintJob {
             .pages
             .get(index)
             .ok_or("invalid output page number")?;
-        self.native.rect(
-            cairo,
-            0.0,
-            0.0,
-            page.width,
-            page.height,
-            Some((1.0, 1.0, 1.0)),
-            None,
-        )?;
+        unsafe {
+            self.native.rect(
+                cairo,
+                0.0,
+                0.0,
+                page.width,
+                page.height,
+                Some((1.0, 1.0, 1.0)),
+                None,
+            )?;
+        }
         for item in &page.items {
             check_cancelled(&self.cancel)?;
-            match item {
-                Item::Text {
-                    x,
-                    y,
-                    spans,
-                    size,
-                    bold,
-                    mono,
-                    width,
-                } => self
-                    .native
-                    .draw_text(cairo, *x, *y, spans, *size, *bold, *mono, *width)?,
-                Item::Rect {
-                    x,
-                    y,
-                    width,
-                    height,
-                    fill,
-                    stroke,
-                } => self
-                    .native
-                    .rect(cairo, *x, *y, *width, *height, *fill, *stroke)?,
-                Item::Svg {
-                    x,
-                    y,
-                    width,
-                    height,
-                    svg,
-                    clip,
-                } => self
-                    .native
-                    .draw_svg(cairo, svg, *x, *y, *width, *height, *clip)?,
+            unsafe {
+                match item {
+                    Item::Text {
+                        x,
+                        y,
+                        spans,
+                        size,
+                        bold,
+                        mono,
+                        width,
+                    } => self
+                        .native
+                        .draw_text(cairo, *x, *y, spans, *size, *bold, *mono, *width)?,
+                    Item::Rect {
+                        x,
+                        y,
+                        width,
+                        height,
+                        fill,
+                        stroke,
+                    } => self
+                        .native
+                        .rect(cairo, *x, *y, *width, *height, *fill, *stroke)?,
+                    Item::Svg {
+                        x,
+                        y,
+                        width,
+                        height,
+                        svg,
+                        clip,
+                    } => self
+                        .native
+                        .draw_svg(cairo, svg, *x, *y, *width, *height, *clip)?,
+                }
             }
         }
         Ok(())
@@ -225,11 +230,41 @@ fn check_cancelled(cancel: &Option<Arc<AtomicBool>>) -> Result<(), String> {
 
 static TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
+fn random_u64() -> u64 {
+    use std::io::Read;
+    let mut buf = [0u8; 8];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        if f.read_exact(&mut buf).is_ok() {
+            return u64::from_ne_bytes(buf);
+        }
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let mut x = nanos ^ ((std::process::id() as u64) << 32) ^ TEMP_ID.fetch_add(1, Ordering::Relaxed);
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58476d1ce4e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d049bb133111eb);
+    x ^ (x >> 31)
+}
+
 /// Write beside the destination, then rename only after Cairo successfully
 /// finishes the PDF. An interrupted/failed export never truncates an old file.
 pub fn export_pdf(src: &str, path: &Path, settings: &Settings) -> Result<Vec<String>, String> {
+    settings.check_cancelled()?;
+    if path.file_name().is_none() {
+        return Err("PDF destination must be a file".into());
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if !parent.is_dir() {
+        return Err(format!("cannot create PDF in {}: directory does not exist", parent.display()));
+    }
     let job = PrintJob::new(src, settings)?;
-    save_pdf(job, path, settings, PrintJob::draw_page)
+    save_pdf(job, path, settings, |j, i, cr| unsafe { j.draw_page(i, cr) })
 }
 
 fn save_pdf(
@@ -249,7 +284,8 @@ fn save_pdf(
     let mut temporary = None;
     for _ in 0..128 {
         let id = TEMP_ID.fetch_add(1, Ordering::Relaxed);
-        let name = format!(".mdglass-{}-{id}.tmp", std::process::id());
+        let nonce = random_u64();
+        let name = format!(".mdglass-{}-{nonce:016x}-{id}.tmp", std::process::id());
         let candidate = parent.join(name);
         match std::fs::DirBuilder::new().mode(0o700).create(&candidate) {
             Ok(()) => {
@@ -287,6 +323,9 @@ fn save_pdf(
         pdf.end_page()?;
     }
     pdf.finish()?;
+    if let Ok(file) = std::fs::File::open(&temporary) {
+        let _ = file.sync_all();
+    }
     settings.check_cancelled()?;
     std::fs::rename(&temporary, path)
         .map_err(|e| format!("cannot save {}: {e}", path.display()))?;
@@ -404,7 +443,7 @@ mod tests {
         let dest = dir.join("old.pdf");
         std::fs::write(&dest, b"original destination").unwrap();
         let result = save_pdf(job, &dest, &settings, |job, index, cr| {
-            job.draw_page(index, cr)?;
+            unsafe { job.draw_page(index, cr)? };
             Err("injected painting failure".into())
         });
         assert!(result.unwrap_err().contains("injected painting failure"));
@@ -417,7 +456,7 @@ mod tests {
         };
         let job = PrintJob::new("Cancelled content", &settings).unwrap();
         let result = save_pdf(job, &dest, &settings, |job, index, cr| {
-            job.draw_page(index, cr)?;
+            unsafe { job.draw_page(index, cr)? };
             cancel.store(true, Ordering::Relaxed);
             Ok(())
         });

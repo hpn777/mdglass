@@ -117,7 +117,7 @@ fn expand_tabs(line: &str) -> String {
     for ch in line.chars() {
         if ch == '\t' {
             let spaces = 4 - column % 4;
-            out.extend(std::iter::repeat(' ').take(spaces));
+            out.extend(std::iter::repeat_n(' ', spaces));
             column += spaces;
         } else {
             out.push(ch);
@@ -265,10 +265,9 @@ impl Layout<'_> {
         if let Some((start, top)) = self.pending_heading {
             let occupied = self.y - top;
             if occupied + minimum > self.height() + 0.01 {
-                return Err(
-                    "Heading and following object cannot fit together; reduce font size or margins"
-                        .into(),
-                );
+                // Keep-with-next cannot be satisfied; drop it and break cleanly.
+                self.pending_heading = None;
+                return self.room(minimum);
             }
             let mut items = self.plan.pages.last_mut().unwrap().items.split_off(start);
             if self.plan.pages.last().unwrap().items.is_empty() {
@@ -316,24 +315,45 @@ impl Layout<'_> {
         mono: bool,
         width: f64,
     ) -> Result<(Vec<Span>, Measure), String> {
+        // Strip trailing line/paragraph separators (e.g. U+2028) that Pango can
+        // keep inside a wrapped line's range so standalone slices don't overlap.
+        while let Some(last) = spans.last_mut() {
+            last.text
+                .truncate(last.text.trim_end_matches(['\u{2028}', '\u{2029}']).len());
+            if !last.text.is_empty() {
+                break;
+            }
+            spans.pop();
+        }
         let mut m = self.measured(&spans, size, bold, mono, None)?;
         if m.width > width + 0.01 {
-            // Pango suppresses trailing break spaces when measuring a wrapped
-            // line. A standalone slice gives those spaces advances again.
-            // Remove only that invisible suffix, never words, code symbols,
-            // leading indentation, or non-breaking spaces.
+            // Pango suppresses trailing breakable whitespace (ASCII or Unicode
+            // like U+3000 / U+2002 / U+2003) when measuring a wrapped line.
+            // Keep non-breaking spaces intact.
+            let is_breakable_space = |c: char| {
+                c.is_whitespace() && !matches!(c, '\u{a0}' | '\u{202f}' | '\u{2060}' | '\u{feff}')
+            };
             while let Some(last) = spans.last_mut() {
-                last.text.truncate(last.text.trim_end_matches([' ', '\t']).len());
-                if !last.text.is_empty() { break; }
+                last.text.truncate(last.text.trim_end_matches(is_breakable_space).len());
+                if !last.text.is_empty() {
+                    break;
+                }
                 spans.pop();
             }
             m = self.measured(&spans, size, bold, mono, None)?;
         }
         if m.width > width + 0.01 {
-            return Err("A wrapped text line exceeds the printable area".into());
+            // Complex-script contextual reshaping (Arabic/Indic mid-word breaks)
+            // can slightly widen a standalone slice; clamp measured width only
+            // when the wrapped layout itself already fit within `width`.
+            m = self.measured(&spans, size, bold, mono, Some(width))?;
+            if m.width > width + 0.01 {
+                return Err("A wrapped text line exceeds the printable area".into());
+            }
         }
         Ok((spans, m))
     }
+    #[allow(clippy::too_many_arguments)]
     fn paragraph(
         &mut self,
         spans: &[Span],
@@ -442,14 +462,10 @@ impl Layout<'_> {
                         {
                             self.pending_heading = Some((start, *y));
                         }
-                    } else if blocks[index + 1..]
-                        .iter()
-                        .find(|b| !matches!(b, Line::Blank))
-                        .is_some_and(|b| matches!(b, Line::Table(_) | Line::Code { .. }))
-                    {
-                        return Err(
-                            "A multi-page heading cannot be kept with its following object".into(),
-                        );
+                    } else {
+                        // A multi-page heading cannot be relocated as a unit;
+                        // let the following object break naturally instead of aborting.
+                        self.pending_heading = None;
                     }
                 }
                 Line::Code { lang, lines } => {
@@ -476,9 +492,21 @@ impl Layout<'_> {
                     // A semantic quote marker survives page breaks, unlike one giant rectangle.
                     let page = self.plan.pages.len() - 1;
                     let start = self.y;
+                    let items_before = self.plan.pages[page].items.len();
                     self.blocks(inner, indent + size * 1.3)?;
                     let last = self.plan.pages.len() - 1;
-                    for n in page..=last {
+                    let first_page = if self.plan.pages[page].items.len() > items_before {
+                        page
+                    } else {
+                        (page + 1).min(last)
+                    };
+                    for n in first_page..=last {
+                        if n == first_page
+                            && first_page == last
+                            && self.plan.pages[n].items.len() <= items_before
+                        {
+                            continue;
+                        }
                         let top = if n == page {
                             start
                         } else {
@@ -559,14 +587,18 @@ impl Layout<'_> {
                     0.0,
                 ),
                 Line::Code { lines, .. } => (
-                    plain(lines.first().map_or("", String::as_str)),
+                    plain(expand_tabs(lines.first().map_or("", String::as_str))),
                     base * 0.9,
                     false,
                     true,
                     PAD,
                 ),
                 Line::Quote { inner } => {
-                    return Ok(gap + self.following_height(inner, indent + base * 1.3)?)
+                    let next_indent = indent + base * 1.3;
+                    if self.width() - next_indent < 2.0 {
+                        return Ok(gap + base * 1.3);
+                    }
+                    return Ok(gap + self.following_height(inner, next_indent)?);
                 }
                 _ => return Ok(gap + base * 1.3),
             };
@@ -639,12 +671,13 @@ impl Layout<'_> {
         if !tile {
             if let Some((_, top)) = self.pending_heading {
                 // Size the diagram for the space below its heading on a fresh
-                // page, then move the pair together only if necessary.
+                // page, or drop keep-with-next if the heading leaves no room.
                 let available = self.height() - (self.y - top);
-                if available <= 0.0 {
-                    return Err("Heading leaves no printable area for diagram".into());
+                if available <= 1.0 {
+                    self.pending_heading = None;
+                } else {
+                    fit = fit.min(available / h);
                 }
-                fit = fit.min(available / h);
             }
             if w * fit <= 0.0 || h * fit <= 0.0 {
                 return Err("Diagram aspect ratio exceeds printable geometry".into());
@@ -682,14 +715,22 @@ impl Layout<'_> {
         )?;
         let caption_height =
             caption.lines.iter().map(|l| l.height).sum::<f64>() + caption_size * 0.5;
+        let min_tile_h = h.min((self.height() * 0.35).max(24.0));
         if self.pending_heading.is_some() {
-            self.object_room(caption_height + h.min(24.0))?;
+            self.object_room(caption_height + min_tile_h)?;
+            if self.bottom() - self.y - caption_height < min_tile_h.min(1.0) {
+                self.pending_heading = None;
+                self.fresh()?;
+            }
         } else {
             self.fresh()?;
         }
         // A heading shares the first tile. Keep one uniform viewport size for
         // the entire grid, so later rows never skip any part of the SVG.
         let ah = self.bottom() - self.y - caption_height;
+        if ah <= 0.0 {
+            return Err("No printable area for diagram tiles".into());
+        }
         let xs = tile_offsets(w, aw, self.settings.overlap)?;
         let ys = tile_offsets(h, ah, self.settings.overlap)?;
         if xs
@@ -722,7 +763,7 @@ impl Layout<'_> {
                     0.0,
                     0.0,
                 )?;
-                let y = top + caption_height;
+                let y = self.y.max(top + caption_height);
                 self.item(Item::Svg {
                     x: self.settings.margin + indent - dx,
                     y: y - dy,
@@ -774,14 +815,10 @@ impl Layout<'_> {
                     .max(self.measured(cell, size, *header, false, None)?.width + 2.0 * PAD);
             }
         }
-        // A single column must always fit; never cut it into horizontal pixel strips.
-        let cap = if n > 1 && self.settings.repeat_first_column {
-            aw * 0.5
-        } else {
-            aw
-        };
+        // A single column must never exceed the page; cap first at full page
+        // width so ordinary 2-column tables use 100% of the printable width.
         for w in &mut widths {
-            *w = w.min(cap);
+            *w = w.min(aw);
         }
         if self.settings.table_mode == FitMode::Fit {
             let sum: f64 = widths.iter().sum();
@@ -798,6 +835,14 @@ impl Layout<'_> {
             // horizontal bands merely because their natural widths are large.
             fit_readable_columns(&mut widths, aw, size * 6.0 + 2.0 * PAD);
         }
+        // Only cap columns for repeated-identifier bands when tiling is actually needed.
+        if n > 1 && self.settings.repeat_first_column && widths.iter().sum::<f64>() > aw + 0.001 {
+            widths[0] = widths[0].min(aw * 0.5);
+            let rest_cap = (aw - widths[0]).max(size * 3.0 + PAD * 2.0);
+            for w in &mut widths[1..] {
+                *w = w.min(rest_cap);
+            }
+        }
         let bands = column_bands(&widths, aw, self.settings.repeat_first_column)?;
         let mut wrapped = Vec::new();
         let mut row_slots = Vec::new();
@@ -805,16 +850,16 @@ impl Layout<'_> {
         for (header, cells) in &rows {
             self.settings.check_cancelled()?;
             let mut row = Vec::new();
-            for i in 0..n {
+            for (i, &col_w) in widths.iter().enumerate() {
                 let spans = cells.get(i).cloned().unwrap_or_default();
                 let m = self.measured(
                     &spans,
                     size,
                     *header,
                     false,
-                    Some((widths[i] - 2.0 * PAD).max(1.0)),
+                    Some((col_w - 2.0 * PAD).max(1.0)),
                 )?;
-                if m.width > widths[i] - 2.0 * PAD + 0.01 {
+                if m.width > col_w - 2.0 * PAD + 0.01 {
                     return Err(
                         "A table glyph is wider than its column; widen columns or reduce font size"
                             .into(),
@@ -867,10 +912,12 @@ impl Layout<'_> {
             }
             // Ordinary rows stay intact; only genuinely oversized rows need
             // synchronized cell-line fragments on multiple pages.
+            // Pack strictly against `remaining` (0.001 slack vs table_row's 0.01
+            // guard) so accumulated IEEE-754 drift never trips the post-condition.
             let row_height = count as f64 * slot + 2.0 * PAD;
             if !chunk.is_empty()
-                && row_height <= self.height() - hh + 0.01
-                && row_height > remaining + 0.01
+                && row_height <= self.height() - hh + 0.001
+                && row_height > remaining + 0.001
             {
                 chunks.push(std::mem::take(&mut chunk));
                 remaining = self.height() - hh;
@@ -878,11 +925,11 @@ impl Layout<'_> {
             let mut from = 0;
             while from < count {
                 self.settings.check_cancelled()?;
-                if remaining + 0.01 < slot + 2.0 * PAD {
+                if remaining + 0.001 < slot + 2.0 * PAD {
                     chunks.push(std::mem::take(&mut chunk));
                     remaining = self.height() - hh;
                 }
-                let capacity = ((remaining - 2.0 * PAD + 0.01) / slot).floor() as usize;
+                let capacity = ((remaining - 2.0 * PAD + 0.001) / slot).floor() as usize;
                 let take = (count - from).min(capacity);
                 if take == 0 {
                     return Err("Table has no room for a row".into());
@@ -1606,7 +1653,7 @@ mod tests {
     }
     #[test]
     fn column_bands_share_row_fragments() {
-        let source=format!("# Heading\n\n| ID | First wide heading | Second wide heading | Third wide heading |\n|---|---|---|---|\n| key | {} | {} | {} |", "one ".repeat(80),"two ".repeat(80),"six ".repeat(80));
+        let source=format!("# Heading\n\n| ID | First wide heading | Second wide heading | Third wide heading |\n|---|---|---|---|\n| key | {} | {} | {} |", "one ".repeat(140),"two ".repeat(140),"six ".repeat(140));
         let p = paginate_with(&source, &small(), &Fake).unwrap();
         assert!(p.pages.len() >= 6);
         let heights: Vec<Vec<f64>> = p
@@ -1640,7 +1687,7 @@ mod tests {
             .collect();
         // A word may itself wrap across a vertical fragment boundary.
         for letter in ['n', 'w', 'x'] {
-            assert_eq!(body.chars().filter(|&c| c == letter).count(), 80);
+            assert_eq!(body.chars().filter(|&c| c == letter).count(), 140);
         }
     }
     #[test]
@@ -1766,5 +1813,42 @@ mod tests {
         let sliced = doc::spans_slice(&spans, 2, 5);
         assert_eq!(sliced[0].text, "猫");
         assert_eq!(sliced[0].url, spans[0].url);
+    }
+
+    #[test]
+    fn two_column_table_uses_full_width_when_tiling_not_needed() {
+        let s = Settings::default(); // repeat_first_column = true, A4 aw ≈ 523pt
+        let doc = "| Key | Description |\n|---|---|\n| k | ".to_string()
+            + &"long description word ".repeat(25)
+            + " |\n";
+        let p = paginate_with(&doc, &s, &Fake).unwrap();
+        let max_rect_w = p.pages[0]
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Rect { width, .. } => Some(*width),
+                _ => None,
+            })
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_rect_w > 350.0,
+            "2-column description was squashed to {max_rect_w:.1}pt"
+        );
+    }
+
+    #[test]
+    fn native_unicode_breakable_spaces_and_controls_paginate_cleanly() {
+        let Ok(native) = Native::load() else {
+            return;
+        };
+        let s = Settings {
+            page_size_override: Some((120.0, 200.0)),
+            margin: 36.0,
+            font_size: 10.0,
+            ..Settings::default()
+        };
+        let doc = "Hello\u{3000}World\u{3000}Again\u{2028}Next\n\n```\nline\x0cwith\x1b[31mctrl\n```\n";
+        let p = paginate(doc, &s, &native).unwrap();
+        assert!(!p.pages.is_empty());
     }
 }

@@ -6,7 +6,7 @@
 // entities, and front-matter. Parsing lives in `doc.rs` and is shared with the
 // native GUI back end (`gui.rs`).
 
-use crate::ansi::{sg, truncate_to, visible_width, wrap, wrap_indent, RESET};
+use crate::ansi::{sanitize_terminal_text, sg, truncate_to, visible_width, wrap, wrap_indent, RESET};
 
 pub use crate::doc::{parse, spans_plain, table_text, Align, Cfg, Line, Role, Span, Style, Table, TableRow};
 
@@ -76,7 +76,7 @@ fn span_ansi(s: &Span, cfg: &Cfg, base: &str) -> String {
     }
     match &s.url {
         Some(url) => {
-            let clean: String = url.chars().filter(|c| *c != '\u{7}' && *c != '\u{1b}').collect();
+            let clean: String = url.chars().filter(|c| !c.is_control()).collect();
             format!("\u{1b}]8;;{clean}\u{1b}\\{}{}{RESET}\u{1b}]8;;\u{1b}\\", sg(&code), s.text)
         }
         None => format!("{}{}{RESET}", sg(&code), s.text),
@@ -245,6 +245,7 @@ fn table_ansi(t: &Table, cfg: &Cfg) -> Vec<String> {
 }
 
 fn fence_top(cfg: &Cfg, lang: &str) -> String {
+    let lang = sanitize_terminal_text(lang);
     if !cfg.color {
         return truncate_to(&format!("```{lang}"), cfg.width);
     }
@@ -267,11 +268,12 @@ fn fence_bottom(cfg: &Cfg) -> String {
 }
 
 fn code_lines(cfg: &Cfg, s: &str, in_block: &mut bool) -> Vec<String> {
+    let clean = sanitize_terminal_text(s);
     if !cfg.color {
-        return wrap(s, cfg.width);
+        return wrap(&clean, cfg.width);
     }
     let base = sg("38;5;252;48;5;236");
-    let body = highlight(s, in_block).replace(RESET, &format!("{RESET}{base}"));
+    let body = highlight(&clean, in_block).replace(RESET, &format!("{RESET}{base}"));
     wrap(&format!("{base}{body}"), cfg.width)
         .into_iter()
         .map(|r| {

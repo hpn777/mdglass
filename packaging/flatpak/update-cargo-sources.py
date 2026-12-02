@@ -26,7 +26,7 @@ sources.append({
     "type": "inline",
     "contents": '[source.vendored-sources]\ndirectory = "cargo/vendor"\n\n'
                 '[source.crates-io]\nreplace-with = "vendored-sources"\n',
-    "dest": "cargo", "dest-filename": "config",
+    "dest": "cargo", "dest-filename": "config.toml",
 })
 destination = Path(__file__).with_name("cargo-sources.json")
 generated = json.dumps(sources, indent=4) + "\n"

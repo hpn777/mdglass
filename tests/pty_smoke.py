@@ -3,7 +3,7 @@
 
 Usage: tests/pty_smoke.py PATH_TO_MDGLASS     (run by `make check`)
 """
-import os, pty, re, select, struct, subprocess, sys, tempfile, time, fcntl, termios
+import atexit, fcntl, os, pty, re, select, shutil, struct, subprocess, sys, tempfile, termios, time
 
 MDGLASS = sys.argv[1]
 failures = []
@@ -19,36 +19,41 @@ def run_pty(args, keys, cols=60, rows=12, timeout=5.0):
     """Run mdglass in a pty, type `keys` one chunk at a time; return (output, exited)."""
     pid, fd = pty.fork()
     if pid == 0:
+        os.environ["TERM"] = "xterm-256color"
+        os.environ.pop("NO_COLOR", None)
         os.execv(MDGLASS, [MDGLASS] + args)
-    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
-    out = b""
+    try:
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+        out = b""
 
-    def pump(seconds):
-        nonlocal out
-        end = time.time() + seconds
-        while time.time() < end:
-            r, _, _ = select.select([fd], [], [], 0.02)
-            if r:
-                try:
-                    out += os.read(fd, 65536)
-                except OSError:
-                    return
+        def pump(seconds):
+            nonlocal out
+            end = time.time() + seconds
+            while time.time() < end:
+                r, _, _ = select.select([fd], [], [], 0.02)
+                if r:
+                    try:
+                        out += os.read(fd, 65536)
+                    except OSError:
+                        return
 
-    pump(0.3)
-    for k in keys:
-        os.write(fd, k)
-        pump(0.15)
-    deadline = time.time() + timeout
-    exited = False
-    while time.time() < deadline:
-        if os.waitpid(pid, os.WNOHANG)[0] == pid:
-            exited = True
-            break
-        pump(0.05)
-    if not exited:
-        os.kill(pid, 9)
-        os.waitpid(pid, 0)
-    return out, exited
+        pump(0.3)
+        for k in keys:
+            os.write(fd, k)
+            pump(0.15)
+        deadline = time.time() + timeout
+        exited = False
+        while time.time() < deadline:
+            if os.waitpid(pid, os.WNOHANG)[0] == pid:
+                exited = True
+                break
+            pump(0.05)
+        if not exited:
+            os.kill(pid, 9)
+            os.waitpid(pid, 0)
+        return out, exited
+    finally:
+        os.close(fd)
 
 
 def visible(b):
@@ -56,6 +61,7 @@ def visible(b):
 
 
 tmp = tempfile.mkdtemp()
+atexit.register(shutil.rmtree, tmp, True)
 
 
 def doc(name, text):

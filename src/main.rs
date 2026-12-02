@@ -9,7 +9,7 @@ mod vector;
 mod render;
 mod output;
 
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 
 use render::{render, Cfg};
 
@@ -35,7 +35,7 @@ OPTIONS:
     -c, --plain       no colors (default when stdout is not a terminal)
         --color       force colors, e.g. `mdglass -n --color FILE | less -R`
         --no-urls     don't show link URLs next to link text
-        --no-diagrams render mermaid fences as source (box art is on by default)
+        --no-diagrams render mermaid/art fences as source (terminal and --export-pdf)
     -h, --help        print this help
     -V, --version     print version
 
@@ -62,8 +62,8 @@ fn main() {
     let mut output_settings = output::Settings::default();
     let mut output_options = false;
 
-    let stdin_piped = !termion::is_tty(&io::stdin());
-    let stdout_tty = termion::is_tty(&io::stdout());
+    let stdin_piped = !io::stdin().is_terminal();
+    let stdout_tty = io::stdout().is_terminal();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         if a == "--" { paths.extend(args); break; }
@@ -174,6 +174,47 @@ fn main() {
         }
     }
 
+    if gui {
+        // Check accessibility without reading every CLI file twice; gui::run loads lazily.
+        let mut gui_paths: Vec<String> = Vec::new();
+        let mut stdin_content: Option<String> = None;
+        let mut failed = false;
+        for path in &paths {
+            if path == "-" {
+                let mut buf = Vec::new();
+                match io::stdin().read_to_end(&mut buf) {
+                    Ok(_) => {
+                        let s = String::from_utf8_lossy(&buf).into_owned();
+                        // empty stdin (e.g. /dev/null when started from the app grid) is no document
+                        if !s.is_empty() && stdin_content.is_none() {
+                            stdin_content = Some(s);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("mdglass: stdin: {e}");
+                        failed = true;
+                    }
+                }
+            } else {
+                match std::fs::File::open(path) {
+                    Ok(_) => gui_paths.push(path.clone()),
+                    Err(e) => {
+                        eprintln!("mdglass: {path}: {e}");
+                        failed = true;
+                    }
+                }
+            }
+        }
+        if gui_paths.is_empty() && stdin_content.is_none() && failed {
+            std::process::exit(1);
+        }
+        if let Err(e) = gui::run(gui_paths, stdin_content) {
+            eprintln!("mdglass: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     let mut files: Vec<(String, String)> = Vec::new();
     let mut failed = false;
     for path in &paths {
@@ -201,21 +242,6 @@ fn main() {
         match output::export_pdf(&files[0].1, std::path::Path::new(&path), &output_settings) {
             Ok(warnings) => for warning in warnings { eprintln!("mdglass: warning: {warning}"); },
             Err(e) => { eprintln!("mdglass: {e}"); std::process::exit(1); }
-        }
-        return;
-    }
-
-    if gui {
-        // empty stdin (e.g. /dev/null when started from the app grid) is no document
-        let stdin_content = files
-            .iter()
-            .find(|(n, c)| n == "-" && !c.is_empty())
-            .map(|(_, c)| c.clone());
-        let paths: Vec<String> =
-            files.iter().filter(|(n, _)| n != "-").map(|(n, _)| n.clone()).collect();
-        if let Err(e) = gui::run(paths, stdin_content) {
-            eprintln!("mdglass: {e}");
-            std::process::exit(1);
         }
         return;
     }

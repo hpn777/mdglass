@@ -11,13 +11,28 @@ cd "$(dirname "$0")/.."
 SERIES=("${@:-resolute}")
 UPSTREAM="$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)"
 DEBVER="$(dpkg-parsechangelog -S Version)"
+DEB_UPSTREAM="${DEBVER%-*}"
+if [ "$UPSTREAM" != "$DEB_UPSTREAM" ]; then
+    echo "build-source: Cargo.toml version ($UPSTREAM) != debian/changelog upstream ($DEB_UPSTREAM)" >&2
+    exit 1
+fi
+[ -z "$(git status --porcelain -- . ':!debian')" ] || { echo "build-source: commit your changes first" >&2; exit 1; }
+
 OUT="$PWD/dist/source"
 ORIG="$OUT/mdglass_${UPSTREAM}.orig.tar.xz"
 mkdir -p "$OUT"
 
+TMPDIRS=()
+cleanup() { [ "${#TMPDIRS[@]}" -gt 0 ] && rm -rf "${TMPDIRS[@]}"; }
+trap cleanup EXIT
+
+if [ -f "$ORIG" ] && [ "${REUSE_ORIG:-0}" != 1 ]; then
+    echo "build-source: $ORIG already exists. Bump Cargo.toml version for new upstream changes, remove $ORIG to rebuild it, or set REUSE_ORIG=1 for a debian/-only revision." >&2
+    exit 1
+fi
+
 if [ ! -f "$ORIG" ]; then
-    [ -z "$(git status --porcelain -- . ':!debian')" ] || { echo "build-source: commit your changes first" >&2; exit 1; }
-    tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+    tmp="$(mktemp -d)"; TMPDIRS+=("$tmp")
     git archive --prefix="mdglass-${UPSTREAM}/" HEAD -- . ':!debian' | tar -x -C "$tmp"
     (cd "$tmp/mdglass-${UPSTREAM}" && cargo vendor --locked vendor >/dev/null)
     tar -C "$tmp" --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$(git log -1 --format=%ct)" \
@@ -26,7 +41,7 @@ if [ ! -f "$ORIG" ]; then
 fi
 
 for series in "${SERIES[@]}"; do
-    work="$(mktemp -d)"
+    work="$(mktemp -d)"; TMPDIRS+=("$work")
     tar -xJf "$ORIG" -C "$work"
     src="$work/mdglass-${UPSTREAM}"
     cp -a debian "$src/"
@@ -36,6 +51,5 @@ for series in "${SERIES[@]}"; do
     sign=(); [ "${UNSIGNED:-}" = 1 ] && sign=(-us -uc)
     (cd "$src" && dpkg-buildpackage -S -sa -d "${sign[@]}" >/dev/null)
     cp "$work"/mdglass_*~"${series}"1* "$OUT/"
-    rm -rf "$work"
     echo "source: $OUT/mdglass_${DEBVER}~${series}1_source.changes"
 done

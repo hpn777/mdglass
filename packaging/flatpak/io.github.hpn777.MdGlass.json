@@ -35,7 +35,17 @@
         {
           "type": "dir",
           "path": "../..",
-          "skip": ["dist", ".flatpak-builder", "repo", "target"]
+          "skip": [
+            ".git",
+            "dist",
+            ".flatpak-builder",
+            "repo",
+            "target",
+            "pkg",
+            "__pycache__",
+            "*.log",
+            "*.flatpak"
+          ]
         },
         "cargo-sources.json"
       ]

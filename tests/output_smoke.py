@@ -38,6 +38,18 @@ def headless_env():
     return env
 
 
+def has_librsvg():
+    library = ctypes.util.find_library("rsvg-2")
+    try:
+        if library is None:
+            ctypes.CDLL("librsvg-2.so.2")
+        else:
+            ctypes.CDLL(library)
+        return True
+    except OSError:
+        return False
+
+
 def missing_native_libraries():
     missing = []
     for name in ("cairo", "pango-1.0", "pangocairo-1.0"):
@@ -358,6 +370,8 @@ class PdfChecks(OutputCase):
             self.assertIn(marker, text)
 
     def test_diagram_modes_tiling_and_source_fallback(self):
+        if not has_librsvg():
+            self.skipTest("librsvg-2.so.2 not installed")
         nodes = [f'N{i}["Node {i:02d} moderately wide label"]' for i in range(16)]
         source = self.document("diagram.md", "```mermaid\ngraph LR\n  " +
                                " --> ".join(nodes) + "\n```\n")
@@ -371,6 +385,8 @@ class PdfChecks(OutputCase):
         self.assertIn("graph LR", self.pdf_text(fallback))
 
     def test_diagram_is_vector_not_embedded_bitmap(self):
+        if not has_librsvg():
+            self.skipTest("librsvg-2.so.2 not installed")
         source = self.document("vector.md", "```mermaid\ngraph LR\nA[Alpha] --> B[Beta]\n```\n")
         path = self.export(source, ("--diagram-mode", "fit"))
         images = self.inspect("pdfimages", ["-list", path]).decode(errors="replace")

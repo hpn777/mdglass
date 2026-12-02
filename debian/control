@@ -2,7 +2,7 @@ Source: mdglass
 Section: text
 Priority: optional
 Maintainer: Rafal Okninski <hpn777@gmail.com>
-Build-Depends: debhelper-compat (= 13), cargo, rustc (>= 1.77)
+Build-Depends: debhelper-compat (= 13), cargo, rustc (>= 1.83)
 Standards-Version: 4.7.0
 Homepage: https://github.com/hpn777/mdglass
 Vcs-Browser: https://github.com/hpn777/mdglass
@@ -12,12 +12,13 @@ Rules-Requires-Root: no
 Package: mdglass
 Architecture: any
 Depends: ${shlibs:Depends}, ${misc:Depends}
-Recommends: libgtk-4-1, libadwaita-1-0, libcairo2, libpango-1.0-0, libpangocairo-1.0-0, librsvg2-2, fonts-dejavu-core
+Recommends: libgtk-4-1, libadwaita-1-0, libcairo2, libpango-1.0-0, libpangocairo-1.0-0, librsvg2-2, librsvg2-common, fonts-dejavu-core
 Description: fast markdown viewer: terminal pager and GNOME preview
  mdglass renders markdown in the terminal with colors, tables, highlighted
- code blocks and clickable links, in a built-in less-style pager with search;
- piped output is plain, word-wrapped text. mdglass --gui opens a native GNOME
- (GTK4/libadwaita) preview window with find, zoom and live reload.
+ code blocks, Mermaid box art and clickable links in a built-in less-style
+ pager with search; piped output is plain, word-wrapped text. mdglass --gui
+ opens a native GNOME (GTK4/libadwaita) preview window with vector diagrams,
+ find, zoom, live reload, native printing and paginated PDF export.
  .
- The GNOME libraries are loaded at runtime, so the terminal viewer works
- without them.
+ The GNOME and PDF libraries are loaded at runtime, so the terminal viewer
+ works without them.

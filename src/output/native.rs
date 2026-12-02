@@ -1,5 +1,6 @@
 //! Headless, dynamically loaded Cairo/Pango backend. No GTK initialization is
 //! involved. Library handles deliberately remain open for the process lifetime.
+use std::cell::RefCell;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::Path;
 use std::sync::OnceLock;
@@ -8,6 +9,7 @@ use crate::doc::{Role, Span, Style};
 
 type Ptr = *mut c_void;
 const SCALE: f64 = 1024.0;
+const RTLD_NOW: c_int = 2;
 
 #[link(name = "dl")]
 unsafe extern "C" {
@@ -18,7 +20,7 @@ unsafe extern "C" {
 
 fn library(name: &str) -> Result<Ptr, String> {
     let name = CString::new(name).unwrap();
-    let handle = unsafe { dlopen(name.as_ptr(), 2) }; // RTLD_NOW, local symbols
+    let handle = unsafe { dlopen(name.as_ptr(), RTLD_NOW) }; // RTLD_NOW, local symbols
     if handle.is_null() {
         let detail = unsafe { dlerror() };
         let detail = if detail.is_null() {
@@ -40,6 +42,7 @@ fn library(name: &str) -> Result<Ptr, String> {
 // Every conversion uses a checked, non-null symbol and a concrete function type.
 macro_rules! load {
     ($lib:expr, $symbol:literal, $ty:ty) => {{
+        const { assert!(std::mem::size_of::<$ty>() == std::mem::size_of::<Ptr>()) };
         let p = unsafe { dlsym($lib, concat!($symbol, "\0").as_ptr().cast()) };
         if p.is_null() {
             return Err(format!("Missing native symbol {}", $symbol));
@@ -48,13 +51,27 @@ macro_rules! load {
     }};
 }
 
-macro_rules! functions {
-    ($name:ident { $( $field:ident : $ty:ty = $lib:ident, $symbol:literal; )* }) => {
+// Single source of truth for struct fields and dynamic symbol loading.
+macro_rules! define_api {
+    ($name:ident [ $( $lname:ident = $soname:literal ),* $(,)? ] { $( $field:ident : $ty:ty = $lib:ident, $symbol:literal; )* }) => {
+        #[allow(dead_code)]
         struct $name { $( $field: $ty, )* }
+        impl $name {
+            fn load() -> Result<Self, String> {
+                $( let $lname = library($soname)?; )*
+                Ok(Self { $( $field: load!($lib, $symbol, $ty), )* })
+            }
+        }
     };
 }
 
-functions!(Api {
+define_api!(Api [
+    c = "libcairo.so.2",
+    p = "libpango-1.0.so.0",
+    pc = "libpangocairo-1.0.so.0",
+    g = "libgobject-2.0.so.0",
+    gl = "libglib-2.0.so.0",
+] {
     surface_create: unsafe extern "C" fn(c_int, c_int, c_int) -> Ptr = c, "cairo_image_surface_create";
     pdf_create: unsafe extern "C" fn(*const c_char, f64, f64) -> Ptr = c, "cairo_pdf_surface_create";
     pdf_size: unsafe extern "C" fn(Ptr, f64, f64) = c, "cairo_pdf_surface_set_size";
@@ -79,14 +96,18 @@ functions!(Api {
     options_new: unsafe extern "C" fn() -> Ptr = c, "cairo_font_options_create";
     options_hint: unsafe extern "C" fn(Ptr, c_int) = c, "cairo_font_options_set_hint_metrics";
     options_destroy: unsafe extern "C" fn(Ptr) = c, "cairo_font_options_destroy";
+    font_map_new: unsafe extern "C" fn() -> Ptr = pc, "pango_cairo_font_map_new";
     context_options: unsafe extern "C" fn(Ptr, Ptr) = pc, "pango_cairo_context_set_font_options";
-    layout_new: unsafe extern "C" fn(Ptr) -> Ptr = pc, "pango_cairo_create_layout";
     layout_show: unsafe extern "C" fn(Ptr, Ptr) = pc, "pango_cairo_show_layout";
     resolution: unsafe extern "C" fn(Ptr, f64) = pc, "pango_cairo_context_set_resolution";
-    layout_context: unsafe extern "C" fn(Ptr) -> Ptr = p, "pango_layout_get_context";
+    font_map_create_context: unsafe extern "C" fn(Ptr) -> Ptr = p, "pango_font_map_create_context";
+    layout_from_context: unsafe extern "C" fn(Ptr) -> Ptr = p, "pango_layout_new";
     context_changed: unsafe extern "C" fn(Ptr) = p, "pango_layout_context_changed";
     context_matrix: unsafe extern "C" fn(Ptr, *const c_void) = p, "pango_context_set_matrix";
-    markup: unsafe extern "C" fn(Ptr, *const c_char, c_int) = p, "pango_layout_set_markup";
+    parse_markup: unsafe extern "C" fn(*const c_char, c_int, u32, *mut Ptr, *mut *mut c_char, *mut u32, *mut *mut GError) -> c_int = p, "pango_parse_markup";
+    layout_set_text: unsafe extern "C" fn(Ptr, *const c_char, c_int) = p, "pango_layout_set_text";
+    layout_set_attrs: unsafe extern "C" fn(Ptr, Ptr) = p, "pango_layout_set_attributes";
+    attr_list_unref: unsafe extern "C" fn(Ptr) = p, "pango_attr_list_unref";
     font_new: unsafe extern "C" fn() -> Ptr = p, "pango_font_description_new";
     font_family: unsafe extern "C" fn(Ptr, *const c_char) = p, "pango_font_description_set_family";
     font_size: unsafe extern "C" fn(Ptr, c_int) = p, "pango_font_description_set_size";
@@ -103,72 +124,10 @@ functions!(Api {
     iter_free: unsafe extern "C" fn(Ptr) = p, "pango_layout_iter_free";
     unref: unsafe extern "C" fn(Ptr) = g, "g_object_unref";
     error_free: unsafe extern "C" fn(*mut GError) = gl, "g_error_free";
+    g_free: unsafe extern "C" fn(Ptr) = gl, "g_free";
 });
 
 impl Api {
-    fn load() -> Result<Self, String> {
-        let c = library("libcairo.so.2")?;
-        let p = library("libpango-1.0.so.0")?;
-        let pc = library("libpangocairo-1.0.so.0")?;
-        let g = library("libgobject-2.0.so.0")?;
-        let gl = library("libglib-2.0.so.0")?;
-        // Keep declarations and loading in one place using a local constructor.
-        macro_rules! build {
-            ($( $field:ident : $ty:ty = $lib:ident, $symbol:literal; )*) => {
-                Ok(Self { $( $field: load!($lib, $symbol, $ty), )* })
-            }
-        }
-        build! {
-            surface_create: unsafe extern "C" fn(c_int,c_int,c_int)->Ptr = c,"cairo_image_surface_create";
-            pdf_create: unsafe extern "C" fn(*const c_char,f64,f64)->Ptr = c,"cairo_pdf_surface_create";
-            pdf_size: unsafe extern "C" fn(Ptr,f64,f64) = c,"cairo_pdf_surface_set_size";
-            surface_status: unsafe extern "C" fn(Ptr)->c_int = c,"cairo_surface_status";
-            surface_finish: unsafe extern "C" fn(Ptr) = c,"cairo_surface_finish";
-            surface_destroy: unsafe extern "C" fn(Ptr) = c,"cairo_surface_destroy";
-            create: unsafe extern "C" fn(Ptr)->Ptr = c,"cairo_create";
-            destroy: unsafe extern "C" fn(Ptr) = c,"cairo_destroy";
-            status: unsafe extern "C" fn(Ptr)->c_int = c,"cairo_status";
-            status_string: unsafe extern "C" fn(c_int)->*const c_char = c,"cairo_status_to_string";
-            save: unsafe extern "C" fn(Ptr) = c,"cairo_save";
-            restore: unsafe extern "C" fn(Ptr) = c,"cairo_restore";
-            move_to: unsafe extern "C" fn(Ptr,f64,f64) = c,"cairo_move_to";
-            rgb: unsafe extern "C" fn(Ptr,f64,f64,f64) = c,"cairo_set_source_rgb";
-            rectangle: unsafe extern "C" fn(Ptr,f64,f64,f64,f64) = c,"cairo_rectangle";
-            fill: unsafe extern "C" fn(Ptr) = c,"cairo_fill";
-            stroke: unsafe extern "C" fn(Ptr) = c,"cairo_stroke";
-            line_width: unsafe extern "C" fn(Ptr,f64) = c,"cairo_set_line_width";
-            clip: unsafe extern "C" fn(Ptr) = c,"cairo_clip";
-            new_path: unsafe extern "C" fn(Ptr) = c,"cairo_new_path";
-            show_page: unsafe extern "C" fn(Ptr) = c,"cairo_show_page";
-            options_new: unsafe extern "C" fn()->Ptr = c,"cairo_font_options_create";
-            options_hint: unsafe extern "C" fn(Ptr,c_int) = c,"cairo_font_options_set_hint_metrics";
-            options_destroy: unsafe extern "C" fn(Ptr) = c,"cairo_font_options_destroy";
-            context_options: unsafe extern "C" fn(Ptr,Ptr) = pc,"pango_cairo_context_set_font_options";
-            layout_new: unsafe extern "C" fn(Ptr)->Ptr = pc,"pango_cairo_create_layout";
-            layout_show: unsafe extern "C" fn(Ptr,Ptr) = pc,"pango_cairo_show_layout";
-            resolution: unsafe extern "C" fn(Ptr,f64) = pc,"pango_cairo_context_set_resolution";
-            layout_context: unsafe extern "C" fn(Ptr)->Ptr = p,"pango_layout_get_context";
-            context_changed: unsafe extern "C" fn(Ptr) = p,"pango_layout_context_changed";
-            context_matrix: unsafe extern "C" fn(Ptr,*const c_void) = p,"pango_context_set_matrix";
-            markup: unsafe extern "C" fn(Ptr,*const c_char,c_int) = p,"pango_layout_set_markup";
-            font_new: unsafe extern "C" fn()->Ptr = p,"pango_font_description_new";
-            font_family: unsafe extern "C" fn(Ptr,*const c_char) = p,"pango_font_description_set_family";
-            font_size: unsafe extern "C" fn(Ptr,c_int) = p,"pango_font_description_set_size";
-            font_weight: unsafe extern "C" fn(Ptr,c_int) = p,"pango_font_description_set_weight";
-            font_free: unsafe extern "C" fn(Ptr) = p,"pango_font_description_free";
-            layout_font: unsafe extern "C" fn(Ptr,Ptr) = p,"pango_layout_set_font_description";
-            layout_width: unsafe extern "C" fn(Ptr,c_int) = p,"pango_layout_set_width";
-            layout_wrap: unsafe extern "C" fn(Ptr,c_int) = p,"pango_layout_set_wrap";
-            layout_extents: unsafe extern "C" fn(Ptr,*mut PangoRect,*mut PangoRect) = p,"pango_layout_get_extents";
-            iter_new: unsafe extern "C" fn(Ptr)->Ptr = p,"pango_layout_get_iter";
-            iter_line: unsafe extern "C" fn(Ptr)->*const PangoLine = p,"pango_layout_iter_get_line_readonly";
-            iter_extents: unsafe extern "C" fn(Ptr,*mut PangoRect,*mut PangoRect) = p,"pango_layout_iter_get_line_extents";
-            iter_next: unsafe extern "C" fn(Ptr)->c_int = p,"pango_layout_iter_next_line";
-            iter_free: unsafe extern "C" fn(Ptr) = p,"pango_layout_iter_free";
-            unref: unsafe extern "C" fn(Ptr) = g,"g_object_unref";
-            error_free: unsafe extern "C" fn(*mut GError) = gl,"g_error_free";
-        }
-    }
 
     fn check(&self, status: c_int) -> Result<(), String> {
         if status == 0 {
@@ -306,6 +265,86 @@ impl Drop for Object<'_> {
     }
 }
 
+struct LayoutIter<'a> {
+    ptr: Ptr,
+    api: &'a Api,
+}
+impl Drop for LayoutIter<'_> {
+    fn drop(&mut self) {
+        unsafe { (self.api.iter_free)(self.ptr) }
+    }
+}
+
+/// Per-thread private PangoFontMap and PangoContext. Isolates background PDF
+/// export threads from GTK4's main-thread global default FontMap (Pango's
+/// FontMap is not thread-safe) and avoids re-creating Cairo/Pango contexts on
+/// every cell measurement.
+struct ThreadPango {
+    api: &'static Api,
+    font_map: Ptr,
+    context: Ptr,
+}
+
+impl Drop for ThreadPango {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.context.is_null() {
+                (self.api.unref)(self.context);
+            }
+            if !self.font_map.is_null() {
+                (self.api.unref)(self.font_map);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static THREAD_PANGO: RefCell<Option<ThreadPango>> = const { RefCell::new(None) };
+}
+
+fn with_thread_pango_context<T>(
+    api: &'static Api,
+    f: impl FnOnce(Ptr) -> Result<T, String>,
+) -> Result<T, String> {
+    THREAD_PANGO.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            unsafe {
+                let font_map = (api.font_map_new)();
+                if font_map.is_null() {
+                    return Err("Cannot create private Pango font map".into());
+                }
+                let context = (api.font_map_create_context)(font_map);
+                if context.is_null() {
+                    (api.unref)(font_map);
+                    return Err("Cannot create Pango context".into());
+                }
+                (api.resolution)(context, 72.0);
+                // Shape in document points, not a printer's device transform.
+                (api.context_matrix)(context, std::ptr::null());
+                let options = (api.options_new)();
+                if options.is_null() {
+                    (api.unref)(context);
+                    (api.unref)(font_map);
+                    return Err("Cannot create Cairo font options".into());
+                }
+                // Avoid device-pixel rounding: measurement and vector PDF
+                // drawing must use the same advances and line breaks.
+                (api.options_hint)(options, 1); // CAIRO_HINT_METRICS_OFF
+                (api.context_options)(context, options);
+                (api.options_destroy)(options);
+                *slot = Some(ThreadPango {
+                    api,
+                    font_map,
+                    context,
+                });
+            }
+        }
+        let ctx = slot.as_ref().unwrap().context;
+        f(ctx)
+    })
+}
+
 pub struct Pdf {
     api: &'static Api,
     surface: Ptr,
@@ -378,6 +417,10 @@ fn escape(text: &str, out: &mut String) {
             // GMarkup normalizes literal CRLF/CR to LF. A character reference
             // keeps the original bytes represented in Pango's line indices.
             '\r' => out.push_str("&#13;"),
+            // Replace XML-illegal control characters with same-byte-length
+            // substitutes so Pango's UTF-8 byte offsets stay 1:1 with `spans`.
+            '\0'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' => out.push(' '),
+            '\u{fffe}' | '\u{ffff}' => out.push('\u{fffd}'),
             _ => out.push(ch),
         }
     }
@@ -386,9 +429,6 @@ fn escape(text: &str, out: &mut String) {
 fn markup(spans: &[Span]) -> Result<CString, String> {
     let mut out = String::new();
     for span in spans {
-        if span.text.chars().any(|ch| matches!(ch, '\0'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{fffe}' | '\u{ffff}')) {
-            return Err("Text contains a control character unsupported by Pango markup".into());
-        }
         // All attributes are constants; user text and URL never become markup.
         let color = match span.role {
             Role::Link => "#175bb5",
@@ -433,14 +473,12 @@ impl Native {
 
     fn layout(
         &self,
-        cr: Ptr,
         spans: &[Span],
         size: f64,
         bold: bool,
         mono: bool,
         width: Option<f64>,
     ) -> Result<Object<'_>, String> {
-        self.api.check_context(cr)?;
         if !size.is_finite() || size <= 0.0 || size * SCALE > c_int::MAX as f64 {
             return Err("Invalid font size".into());
         }
@@ -450,29 +488,12 @@ impl Native {
             }
         }
         let text = markup(spans)?;
-        unsafe {
-            let ptr = (self.api.layout_new)(cr);
+        with_thread_pango_context(self.api, |context| unsafe {
+            let ptr = (self.api.layout_from_context)(context);
             if ptr.is_null() {
                 return Err("Cannot create Pango layout".into());
             }
             let layout = Object { ptr, api: self.api };
-            let context = (self.api.layout_context)(ptr);
-            if context.is_null() {
-                return Err("Cannot create Pango context".into());
-            }
-            (self.api.resolution)(context, 72.0);
-            // Shape in document points, not the printer's device transform.
-            // Cairo applies its existing transform when showing the layout.
-            (self.api.context_matrix)(context, std::ptr::null());
-            let options = (self.api.options_new)();
-            if options.is_null() {
-                return Err("Cannot create Cairo font options".into());
-            }
-            // Avoid device-pixel rounding: image measurement and vector PDF
-            // drawing must use the same advances and line breaks.
-            (self.api.options_hint)(options, 1); // CAIRO_HINT_METRICS_OFF
-            (self.api.context_options)(context, options);
-            (self.api.options_destroy)(options);
             (self.api.context_changed)(ptr);
             let font = (self.api.font_new)();
             if font.is_null() {
@@ -495,9 +516,40 @@ impl Native {
                 width.map_or(-1, |w| (w * SCALE).round().max(1.0) as c_int),
             );
             (self.api.layout_wrap)(ptr, 2); // PANGO_WRAP_WORD_CHAR
-            (self.api.markup)(ptr, text.as_ptr(), text.as_bytes().len() as c_int);
+            let mut attrs: Ptr = std::ptr::null_mut();
+            let mut plain: *mut c_char = std::ptr::null_mut();
+            let mut error: *mut GError = std::ptr::null_mut();
+            let ok = (self.api.parse_markup)(
+                text.as_ptr(),
+                text.as_bytes().len() as c_int,
+                0,
+                &mut attrs,
+                &mut plain,
+                std::ptr::null_mut(),
+                &mut error,
+            );
+            if ok == 0 {
+                if !attrs.is_null() {
+                    (self.api.attr_list_unref)(attrs);
+                }
+                if !plain.is_null() {
+                    (self.api.g_free)(plain.cast());
+                }
+                return Err(self.svg_error(error, "Cannot parse Pango markup"));
+            }
+            if !error.is_null() {
+                (self.api.error_free)(error);
+            }
+            if !plain.is_null() {
+                (self.api.layout_set_text)(ptr, plain, -1);
+                (self.api.g_free)(plain.cast());
+            }
+            if !attrs.is_null() {
+                (self.api.layout_set_attrs)(ptr, attrs);
+                (self.api.attr_list_unref)(attrs);
+            }
             Ok(layout)
-        }
+        })
     }
 
     pub fn text(
@@ -508,20 +560,7 @@ impl Native {
         mono: bool,
         width: Option<f64>,
     ) -> Result<TextLayout, String> {
-        // A tiny image surface only provides a font context; no display required.
-        let surface = unsafe { (self.api.surface_create)(0, 1, 1) };
-        if surface.is_null() {
-            return Err("Cannot create Cairo measurement surface".into());
-        }
-        let cr = unsafe { (self.api.create)(surface) };
-        let scratch = Pdf {
-            api: self.api,
-            surface,
-            cr,
-        };
-        self.api
-            .check(unsafe { (self.api.surface_status)(surface) })?;
-        let layout = self.layout(scratch.cr, spans, size, bold, mono, width)?;
+        let layout = self.layout(spans, size, bold, mono, width)?;
         let mut logical = PangoRect::default();
         let mut lines = Vec::new();
         unsafe {
@@ -529,15 +568,19 @@ impl Native {
             if logical.width < 0 || logical.height < 0 {
                 return Err("Text exceeds Pango's coordinate range".into());
             }
-            let iter = (self.api.iter_new)(layout.ptr);
-            if iter.is_null() {
+            let iter_ptr = (self.api.iter_new)(layout.ptr);
+            if iter_ptr.is_null() {
                 return Err("Cannot iterate Pango layout".into());
             }
+            let iter = LayoutIter {
+                ptr: iter_ptr,
+                api: self.api,
+            };
             loop {
-                let line = (self.api.iter_line)(iter);
+                let line = (self.api.iter_line)(iter.ptr);
                 if !line.is_null() {
                     let mut rect = PangoRect::default();
-                    (self.api.iter_extents)(iter, std::ptr::null_mut(), &mut rect);
+                    (self.api.iter_extents)(iter.ptr, std::ptr::null_mut(), &mut rect);
                     // Pango excludes paragraph separators from each line's
                     // length, but includes them when advancing start_index.
                     lines.push(TextLine {
@@ -546,13 +589,11 @@ impl Native {
                         height: (rect.height as f64 / SCALE).max(size),
                     });
                 }
-                if (self.api.iter_next)(iter) == 0 {
+                if (self.api.iter_next)(iter.ptr) == 0 {
                     break;
                 }
             }
-            (self.api.iter_free)(iter);
         }
-        self.api.check_context(cr)?;
         Ok(TextLayout {
             width: logical.width as f64 / SCALE,
             height: (logical.height as f64 / SCALE).max(size),
@@ -581,7 +622,10 @@ impl Native {
         Ok(pdf)
     }
 
-    pub fn draw_text(
+    /// # Safety
+    /// `cr` must be null or a valid, live Cairo context on its owning thread.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn draw_text(
         &self,
         cr: Ptr,
         x: f64,
@@ -592,10 +636,11 @@ impl Native {
         mono: bool,
         width: Option<f64>,
     ) -> Result<(), String> {
+        self.api.check_context(cr)?;
         if !x.is_finite() || !y.is_finite() {
             return Err("Invalid text position".into());
         }
-        let layout = self.layout(cr, spans, size, bold, mono, width)?;
+        let layout = self.layout(spans, size, bold, mono, width)?;
         unsafe {
             (self.api.save)(cr);
             (self.api.move_to)(cr, x, y);
@@ -605,7 +650,10 @@ impl Native {
         self.api.check_context(cr)
     }
 
-    pub fn rect(
+    /// # Safety
+    /// `cr` must be null or a valid, live Cairo context on its owning thread.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn rect(
         &self,
         cr: Ptr,
         x: f64,
@@ -719,7 +767,10 @@ impl Native {
         Ok((w, h))
     }
 
-    pub fn draw_svg(
+    /// # Safety
+    /// `cr` must be null or a valid, live Cairo context on its owning thread.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn draw_svg(
         &self,
         cr: Ptr,
         svg: &str,
@@ -775,19 +826,9 @@ impl Native {
     }
 }
 
-/// A deliberately conservative policy for untrusted SVG. Internal fragment
-/// references work; external images, stylesheets, entities and CSS escapes don't.
-/// librsvg's no-base-URI policy is the second, independent protection layer.
-fn safe_svg(svg: &str) -> Result<(), String> {
-    if svg.len() > 16 * 1024 * 1024 {
-        return Err("SVG exceeds the 16 MiB safety limit".into());
-    }
-    // XML character references are decoded BEFORE CSS is parsed. Inspect that
-    // decoded spelling too, so e.g. u&#114;l(...) and &#64;import cannot bypass
-    // the policy. Named XML entities cannot encode CSS punctuation/keywords;
-    // custom entities are prohibited below along with all DTDs.
-    let mut decoded = String::with_capacity(svg.len());
-    let mut rest = svg;
+fn decode_char_refs(input: &str) -> Result<String, String> {
+    let mut decoded = String::with_capacity(input.len());
+    let mut rest = input;
     while let Some(pos) = rest.find("&#") {
         decoded.push_str(&rest[..pos]);
         rest = &rest[pos + 2..];
@@ -795,7 +836,8 @@ fn safe_svg(svg: &str) -> Result<(), String> {
             return Err("Malformed SVG character reference".into());
         };
         let digits = &rest[..end];
-        let value = if let Some(hex) = digits.strip_prefix('x') {
+        let value = if let Some(hex) = digits.strip_prefix('x').or_else(|| digits.strip_prefix('X'))
+        {
             u32::from_str_radix(hex, 16)
         } else {
             digits.parse::<u32>()
@@ -808,11 +850,13 @@ fn safe_svg(svg: &str) -> Result<(), String> {
         rest = &rest[end + 1..];
     }
     decoded.push_str(rest);
+    Ok(decoded)
+}
+
+fn check_active_svg_fragment(fragment: &str) -> Result<(), String> {
+    let decoded = decode_char_refs(fragment)?;
     let lower = decoded.to_ascii_lowercase();
-    if lower.contains("<!doctype")
-        || lower.contains("<!entity")
-        || lower.contains("<?xml-stylesheet")
-        || lower.contains("xml:base")
+    if lower.contains("xml:base")
         || lower.contains('\\')
         || lower.contains('@')
         || lower.contains('\0')
@@ -847,6 +891,125 @@ fn safe_svg(svg: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// A deliberately conservative policy for untrusted SVG. Internal fragment
+/// references work; external images, stylesheets, entities and CSS escapes don't.
+/// librsvg's no-base-URI policy is the second, independent protection layer.
+///
+/// Inspects XML declarations globally, strips XML comments and unwraps CDATA
+/// before checking `<style>` bodies and tag attributes (so comment/CDATA
+/// splitting cannot hide `url(data:...)` while literal `@`, `\`, `/*` inside
+/// `<text>` diagram labels remain allowed).
+pub(crate) fn safe_svg(svg: &str) -> Result<(), String> {
+    if svg.len() > 16 * 1024 * 1024 {
+        return Err("SVG exceeds the 16 MiB safety limit".into());
+    }
+    if svg.contains('\0') {
+        return Err("SVG contains NUL byte".into());
+    }
+    let bytes = svg.as_bytes();
+    let mut i = 0usize;
+    let mut in_style = false;
+    let mut style_buf = String::new();
+    while i < bytes.len() {
+        let rest = &svg[i..];
+        if let Some(after) = rest.strip_prefix("<!--") {
+            let Some(end) = after.find("-->") else {
+                return Err("Unclosed XML comment in SVG".into());
+            };
+            i += 4 + end + 3;
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("<![CDATA[") {
+            let Some(end) = after.find("]]>") else {
+                return Err("Unclosed CDATA section in SVG".into());
+            };
+            if in_style {
+                style_buf.push_str(&after[..end]);
+            }
+            i += 9 + end + 3;
+            continue;
+        }
+        if bytes[i] == b'<' {
+            // Find the end of the tag, respecting quoted attributes.
+            let mut j = i + 1;
+            let mut quote: Option<u8> = None;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if let Some(q) = quote {
+                    if b == q {
+                        quote = None;
+                    }
+                } else if b == b'"' || b == b'\'' {
+                    quote = Some(b);
+                } else if b == b'>' {
+                    break;
+                }
+                j += 1;
+            }
+            if j >= bytes.len() {
+                return Err("Unclosed XML tag in SVG".into());
+            }
+            let tag = &svg[i..=j];
+            let lower_tag = tag.to_ascii_lowercase();
+            if lower_tag.starts_with("<!doctype")
+                || lower_tag.starts_with("<!entity")
+                || lower_tag.starts_with("<?xml-stylesheet")
+            {
+                return Err(
+                    "SVG external resources, entities, base URIs and CSS imports/escapes are disabled"
+                        .into(),
+                );
+            }
+            // Reject nested DTD/entity declarations inside any <!...> construct.
+            if lower_tag.starts_with("<!")
+                && (lower_tag.contains("doctype") || lower_tag.contains("entity"))
+            {
+                return Err(
+                    "SVG external resources, entities, base URIs and CSS imports/escapes are disabled"
+                        .into(),
+                );
+            }
+            let raw_name = lower_tag[1..]
+                .trim_start()
+                .split(|c: char| c.is_ascii_whitespace() || matches!(c, '>' | '/'))
+                .next()
+                .unwrap_or("");
+            let is_close = lower_tag[1..].trim_start().starts_with('/');
+            let local_name = raw_name
+                .trim_start_matches('/')
+                .rsplit_once(':')
+                .map_or(raw_name.trim_start_matches('/'), |(_, l)| l);
+            if in_style {
+                if is_close && local_name == "style" {
+                    check_active_svg_fragment(&style_buf)?;
+                    style_buf.clear();
+                    in_style = false;
+                } else {
+                    // Reject unexpected tags inside <style> after checking them.
+                    check_active_svg_fragment(tag)?;
+                }
+            } else {
+                check_active_svg_fragment(tag)?;
+                if !is_close && local_name == "style" && !tag.trim_end().ends_with("/>") {
+                    in_style = true;
+                }
+            }
+            i = j + 1;
+            continue;
+        }
+        // Character data between tags.
+        let next = svg[i..].find('<').map_or(svg.len(), |p| i + p);
+        if in_style {
+            style_buf.push_str(&svg[i..next]);
+        }
+        i = next;
+    }
+    if in_style {
+        return Err("Unclosed <style> element in SVG".into());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -867,15 +1030,20 @@ mod tests {
     fn svg_resource_policy() {
         assert!(safe_svg("<svg><use href='#a'/><path fill='url(#a)'/></svg>").is_ok());
         assert!(safe_svg("<svg><use href='&#35;a'/></svg>").is_ok());
+        // Legitimate diagram text containing @, \, /* must be allowed.
+        assert!(safe_svg("<svg><text>user@example.com C:\\path /* glob */</text></svg>").is_ok());
         for s in [
             "<svg><image href='file:///etc/passwd'/></svg>",
             "<svg xml:base='file:///'/>",
             "<!DOCTYPE svg []><svg/>",
             "<svg><style>@import 'x';</style></svg>",
+            "<svg><svg:style>@import 'x';</svg:style></svg>",
             "<svg><path fill='url(https://example.org)'/></svg>",
             "<svg><path fill='u&#114;l(file:///etc/passwd)'/></svg>",
             "<svg><style>&#64;import 'file:///etc/passwd';</style></svg>",
             "<svg><style>/* comment */ @import 'x';</style></svg>",
+            "<svg><style>rect{fill:u<!-- -->rl(data:image/svg+xml,AA);}</style></svg>",
+            "<svg><style><![CDATA[u]]><![CDATA[rl(data:image/svg+xml,AA)]]></style></svg>",
             "<svg><path fill='&#x5c;75rl(file:///etc/passwd)'/></svg>",
             "<svg><image href='data:image/png;base64,AAAA'/></svg>",
             "<?xml-stylesheet href='file:///etc/passwd'?><svg/>",
@@ -911,14 +1079,14 @@ mod tests {
                 (native.api.save)(cr);
                 scale(cr, factor, factor);
             }
-            let layout = native.layout(cr, &spans, 12.0, false, false, Some(81.0))?;
+            let layout = native.layout(&spans, 12.0, false, false, Some(81.0))?;
             let mut logical = PangoRect::default();
             unsafe {
                 (native.api.layout_extents)(layout.ptr, std::ptr::null_mut(), &mut logical);
             }
             assert_eq!(logical.width as f64 / SCALE, expected.width);
             assert_eq!(logical.height as f64 / SCALE, expected.height);
-            native.draw_text(cr, 0.0, 0.0, &spans, 12.0, false, false, Some(81.0))?;
+            unsafe { native.draw_text(cr, 0.0, 0.0, &spans, 12.0, false, false, Some(81.0))? };
             unsafe {
                 (native.api.restore)(cr);
             }
@@ -966,8 +1134,8 @@ mod tests {
             .text(&[], 12.0, false, false, Some(f64::MAX))
             .is_err());
         assert!(dimensions(f64::MAX, 100.0).is_err());
-        assert!(native
-            .draw_text(
+        assert!(unsafe {
+            native.draw_text(
                 std::ptr::null_mut(),
                 0.0,
                 0.0,
@@ -975,9 +1143,10 @@ mod tests {
                 12.0,
                 false,
                 false,
-                None
+                None,
             )
-            .is_err());
+        }
+        .is_err());
     }
 
     #[test]
@@ -1035,15 +1204,17 @@ mod tests {
         unsafe {
             (native.api.rectangle)(cr, 0.0, 0.0, 50.0, 50.0);
         }
-        native.draw_svg(
-            cr,
-            svg,
-            10.0,
-            10.0,
-            20.0,
-            20.0,
-            Some((15.0, 0.0, 5.0, 50.0)),
-        )?;
+        unsafe {
+            native.draw_svg(
+                cr,
+                svg,
+                10.0,
+                10.0,
+                20.0,
+                20.0,
+                Some((15.0, 0.0, 5.0, 50.0)),
+            )?;
+        }
         unsafe {
             flush(surface);
             let bytes = data(surface);
@@ -1125,37 +1296,41 @@ mod tests {
         let path = std::env::temp_dir().join(format!("mdglass-native-{}.pdf", std::process::id()));
         let pdf = native.pdf(&path, 200.0, 200.0).unwrap();
         pdf.page(200.0, 200.0).unwrap();
-        native
-            .draw_text(
-                pdf.context(),
-                10.0,
-                10.0,
-                &spans,
-                12.0,
-                false,
-                false,
-                Some(180.0),
-            )
-            .unwrap();
-        native
-            .rect(
-                pdf.context(),
-                10.0,
-                100.0,
-                30.0,
-                20.0,
-                Some((1.0, 0.0, 0.0)),
-                None,
-            )
-            .unwrap();
-        if RSVG.get_or_init(Rsvg::load).is_ok() {
-            native.draw_svg(pdf.context(), "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'><rect width='20' height='20' fill='blue'/></svg>", 100.0,100.0,50.0,50.0,Some((110.0,100.0,20.0,50.0))).unwrap();
+        unsafe {
+            native
+                .draw_text(
+                    pdf.context(),
+                    10.0,
+                    10.0,
+                    &spans,
+                    12.0,
+                    false,
+                    false,
+                    Some(180.0),
+                )
+                .unwrap();
+            native
+                .rect(
+                    pdf.context(),
+                    10.0,
+                    100.0,
+                    30.0,
+                    20.0,
+                    Some((1.0, 0.0, 0.0)),
+                    None,
+                )
+                .unwrap();
+            if RSVG.get_or_init(Rsvg::load).is_ok() {
+                native.draw_svg(pdf.context(), "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'><rect width='20' height='20' fill='blue'/></svg>", 100.0,100.0,50.0,50.0,Some((110.0,100.0,20.0,50.0))).unwrap();
+            }
         }
         pdf.end_page().unwrap();
         pdf.page(300.0, 400.0).unwrap();
-        native
-            .draw_text(pdf.context(), 10.0, 10.0, &spans, 12.0, false, false, None)
-            .unwrap();
+        unsafe {
+            native
+                .draw_text(pdf.context(), 10.0, 10.0, &spans, 12.0, false, false, None)
+                .unwrap();
+        }
         pdf.end_page().unwrap();
         pdf.finish().unwrap();
         let bytes = std::fs::read(&path).unwrap();

@@ -273,7 +273,7 @@ fn try_entity(ch: &[char], i: usize) -> Option<(&'static str, usize)> {
                 .iter()
                 .find(|(n, _)| *n == name)
                 .map(|(_, r)| *r)
-                .or_else(|| match name.as_str() {
+                .or(match name.as_str() {
                     "#39" => Some("'"),
                     "#38" => Some("&"),
                     "#60" => Some("<"),
@@ -296,7 +296,10 @@ fn try_entity(ch: &[char], i: usize) -> Option<(&'static str, usize)> {
     None
 }
 
-fn emit_link(label: &str, target: &str, img: bool, cfg: &Cfg, out: &mut Vec<Span>) {
+const MAX_INLINE_DEPTH: usize = 16;
+const MAX_BLOCK_DEPTH: usize = 32;
+
+fn emit_link(label: &str, target: &str, img: bool, cfg: &Cfg, depth: usize, out: &mut Vec<Span>) {
     if img {
         out.push(Span::with("◈ ", Style::empty(), Role::Image));
         let alt = if label.trim().is_empty() { target } else { label };
@@ -305,7 +308,7 @@ fn emit_link(label: &str, target: &str, img: bool, cfg: &Cfg, out: &mut Vec<Span
             out.push(Span::with(format!(" ({target})"), Style::empty(), Role::Faint));
         }
     } else {
-        let mut text = inline_spans(label, cfg);
+        let mut text = inline_spans_depth(label, cfg, depth + 1);
         restyle(&mut text, Style::empty(), Role::Link);
         for s in text.iter_mut() {
             if s.url.is_none() {
@@ -319,43 +322,53 @@ fn emit_link(label: &str, target: &str, img: bool, cfg: &Cfg, out: &mut Vec<Span
     }
 }
 
-fn parse_bracket(ch: &[char], i: usize, cfg: &Cfg, out: &mut Vec<Span>) -> Option<usize> {
+/// Precompute matching `]` for each `[` in O(n), respecting backslash escapes.
+fn match_brackets(ch: &[char]) -> Vec<Option<usize>> {
+    let mut matching = vec![None; ch.len()];
+    let mut stack: Vec<usize> = Vec::new();
+    let mut i = 0;
+    while i < ch.len() {
+        match ch[i] {
+            '\\' => i += 1,
+            '[' => stack.push(i),
+            ']' => {
+                if let Some(open) = stack.pop() {
+                    matching[open] = Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    matching
+}
+
+fn parse_bracket(
+    ch: &[char],
+    i: usize,
+    cfg: &Cfg,
+    depth: usize,
+    brackets: &[Option<usize>],
+    out: &mut Vec<Span>,
+) -> Option<usize> {
     let img = ch[i] == '!';
     let o = if img { i + 1 } else { i };
     if ch.get(o) != Some(&'[') {
         return None;
     }
-    let mut depth = 0usize;
-    let mut j = o;
-    while j < ch.len() {
-        match ch[j] {
-            '[' => depth += 1,
-            ']' => {
-                depth -= 1;
-                if depth == 0 {
-                    break;
-                }
-            }
-            '\\' => j += 1,
-            _ => {}
-        }
-        j += 1;
-    }
-    if j >= ch.len() {
-        return None;
-    }
+    let j = brackets[o]?;
     let label: String = ch[o + 1..j].iter().collect();
     if ch.get(j + 1) != Some(&'(') {
         // reference forms: [text][ref], [text][], [ref]
         let (key, next) = if ch.get(j + 1) == Some(&'[') {
-            let close = (j + 2..ch.len()).find(|&k| ch[k] == ']')?;
+            let close = brackets[j + 1]?;
             let r: String = ch[j + 2..close].iter().collect();
             (if r.trim().is_empty() { label.clone() } else { r }, close + 1)
         } else {
             (label.clone(), j + 1)
         };
         let target = cfg.refs.get(&ref_key(&key))?.clone();
-        emit_link(&label, &target, img, cfg, out);
+        emit_link(&label, &target, img, cfg, depth, out);
         return Some(next);
     }
     let mut pd = 1usize;
@@ -379,13 +392,17 @@ fn parse_bracket(ch: &[char], i: usize, cfg: &Cfg, out: &mut Vec<Span>) -> Optio
     }
     let target: String = ch[j + 2..k].iter().collect();
     let target = target.split_whitespace().next().unwrap_or("").trim_matches(['<', '>']);
-    emit_link(&label, target, img, cfg, out);
+    emit_link(&label, target, img, cfg, depth, out);
     Some(k + 1)
 }
 
 /// Inline markdown (emphasis, code, links, images, entities, escapes,
 /// autolinks) as styled spans, for one logical line.
 pub fn inline_spans(src: &str, cfg: &Cfg) -> Vec<Span> {
+    inline_spans_depth(src, cfg, 0)
+}
+
+fn inline_spans_depth(src: &str, cfg: &Cfg, depth: usize) -> Vec<Span> {
     let ch: Vec<char> = src.trim_end().chars().collect();
     let n = ch.len();
     let mut out: Vec<Span> = Vec::new();
@@ -399,12 +416,39 @@ pub fn inline_spans(src: &str, cfg: &Cfg) -> Vec<Span> {
             }
         };
     }
+    if depth >= MAX_INLINE_DEPTH {
+        let mut sink = String::new();
+        while i < n {
+            if ch[i] == '\u{1b}' {
+                copy_escape(&ch, &mut i, &mut sink);
+                sink.clear();
+            } else if !('\u{80}'..='\u{9f}').contains(&ch[i]) {
+                text.push(ch[i]);
+                i += 1;
+            } else {
+                i += 1;
+            }
+        }
+        flush!();
+        return out;
+    }
+    let brackets = match_brackets(&ch);
+    // Once a closer search fails for a delimiter, no later opener on the same
+    // line can find one either — prevents O(n^2) scans on unmatched markers.
+    let mut no_star = [false; 4]; // indexed by run need 1..=3
+    let mut no_under = [false; 4];
+    let mut no_tilde = false;
+    let mut no_backtick: std::collections::HashSet<usize> = std::collections::HashSet::new();
     while i < n {
         let c = ch[i];
         if c == '\u{1b}' {
             // pre-existing escapes carry no meaning here: drop them
             let mut sink = String::new();
             copy_escape(&ch, &mut i, &mut sink);
+            continue;
+        }
+        if ('\u{80}'..='\u{9f}').contains(&c) {
+            i += 1;
             continue;
         }
         match c {
@@ -414,23 +458,28 @@ pub fn inline_spans(src: &str, cfg: &Cfg) -> Vec<Span> {
             }
             '`' => {
                 let run = run_len(&ch, i, '`');
-                let mut j = i + run;
                 let mut close = None;
-                while j < n {
-                    if ch[j] == '`' {
-                        let r2 = run_len(&ch, j, '`');
-                        if r2 == run {
-                            close = Some(j);
-                            break;
+                if !no_backtick.contains(&run) {
+                    let mut j = i + run;
+                    while j < n {
+                        if ch[j] == '`' {
+                            let r2 = run_len(&ch, j, '`');
+                            if r2 == run {
+                                close = Some(j);
+                                break;
+                            }
+                            j += r2;
+                        } else {
+                            j += 1;
                         }
-                        j += r2;
-                    } else {
-                        j += 1;
+                    }
+                    if close.is_none() {
+                        no_backtick.insert(run);
                     }
                 }
                 if let Some(cj) = close {
                     let mut inner: String = ch[i + run..cj].iter().collect();
-                    inner.retain(|c| c != '\u{1b}');
+                    inner.retain(|c| c != '\u{1b}' && !('\u{80}'..='\u{9f}').contains(&c));
                     if inner.len() > 2 && inner.starts_with(' ') && inner.ends_with(' ') {
                         inner = inner[1..inner.len() - 1].to_string();
                     }
@@ -438,8 +487,10 @@ pub fn inline_spans(src: &str, cfg: &Cfg) -> Vec<Span> {
                     out.push(Span::with(inner, Style::empty(), Role::Code));
                     i = cj + run;
                 } else {
-                    text.push('`');
-                    i += 1;
+                    for _ in 0..run {
+                        text.push('`');
+                    }
+                    i += run;
                 }
             }
             '*' | '_' => {
@@ -449,25 +500,27 @@ pub fn inline_spans(src: &str, cfg: &Cfg) -> Vec<Span> {
                 let flanking = after < n && ch[after] != ' ' && ch[after] != '\t';
                 let mut done = false;
                 if opener_ok && flanking {
+                    let no_close = if c == '*' { &mut no_star } else { &mut no_under };
                     for (need, style) in [
                         (3, Style::BOLD | Style::ITALIC),
                         (2, Style::BOLD),
                         (1, Style::ITALIC),
                     ] {
-                        if run < need {
+                        if run < need || no_close[need] {
                             continue;
                         }
                         let tok: Vec<char> = vec![c; need];
                         if let Some(j) = find_closer(&ch, after, &tok) {
                             let inner: String = ch[after..j].iter().collect();
                             flush!();
-                            let mut body = inline_spans(&inner, cfg);
+                            let mut body = inline_spans_depth(&inner, cfg, depth + 1);
                             restyle(&mut body, style, Role::None);
                             out.extend(body);
                             i = j + need;
                             done = true;
                             break;
                         }
+                        no_close[need] = true;
                     }
                 }
                 if !done {
@@ -477,21 +530,23 @@ pub fn inline_spans(src: &str, cfg: &Cfg) -> Vec<Span> {
             }
             '~' if run_len(&ch, i, '~') >= 2 => {
                 let tok = ['~', '~'];
-                if let Some(j) = find_closer(&ch, i + 2, &tok) {
+                let found = if no_tilde { None } else { find_closer(&ch, i + 2, &tok) };
+                if let Some(j) = found {
                     let inner: String = ch[i + 2..j].iter().collect();
                     flush!();
-                    let mut body = inline_spans(&inner, cfg);
+                    let mut body = inline_spans_depth(&inner, cfg, depth + 1);
                     restyle(&mut body, Style::STRIKE, Role::None);
                     out.extend(body);
                     i = j + 2;
                 } else {
+                    no_tilde = true;
                     text.push('~');
                     i += 1;
                 }
             }
             '!' | '[' => {
                 flush!();
-                if let Some(next) = parse_bracket(&ch, i, cfg, &mut out) {
+                if let Some(next) = parse_bracket(&ch, i, cfg, depth, &brackets, &mut out) {
                     i = next;
                 } else {
                     text.push(c);
@@ -567,12 +622,25 @@ pub fn parse(src: &str, cfg: &Cfg) -> Vec<Line> {
     let lines: Vec<&str> = normalized.split('\n').collect();
     let body = &lines[front_matter_end(&lines).map(|e| e + 1).unwrap_or(0)..];
     let mut cfg = cfg.clone();
+    let mut open_fence: Option<(String, char)> = None;
     for l in body {
+        let t = l.trim();
+        if let Some((ref fence, fc)) = open_fence {
+            if t.starts_with(fence.as_str()) && t.chars().all(|c| c == fc || c == ' ') {
+                open_fence = None;
+            }
+            continue;
+        }
+        if let Some((fence, _)) = fence_open(t) {
+            let fc = fence.chars().next().unwrap();
+            open_fence = Some((fence, fc));
+            continue;
+        }
         if let Some((k, v)) = ref_def(l) {
             cfg.refs.entry(k).or_insert(v);
         }
     }
-    let mut out = blocks(body, &cfg);
+    let mut out = blocks(body, &cfg, 0);
     while matches!(out.last(), Some(Line::Blank)) {
         out.pop();
     }
@@ -653,7 +721,7 @@ fn list_item(l: &str) -> Option<(usize, Marker, String)> {
     None
 }
 
-fn blocks(lines: &[&str], cfg: &Cfg) -> Vec<Line> {
+fn blocks(lines: &[&str], cfg: &Cfg, depth: usize) -> Vec<Line> {
     let mut out: Vec<Line> = Vec::new();
     let mut i = 0usize;
     let mut in_list = false;
@@ -710,7 +778,13 @@ fn blocks(lines: &[&str], cfg: &Cfg) -> Vec<Line> {
         if t.starts_with('#') {
             let lvl = t.chars().take_while(|&c| c == '#').count();
             if lvl <= 6 && (t.len() == lvl || t.as_bytes()[lvl] == b' ') {
-                let text = t[lvl..].trim().trim_end_matches('#').trim_end();
+                let raw = t[lvl..].trim();
+                let stripped = raw.trim_end_matches('#');
+                let text = if stripped.is_empty() || stripped.ends_with(' ') {
+                    stripped.trim_end()
+                } else {
+                    raw
+                };
                 push_blank(&mut out);
                 out.push(Line::Heading { lvl, spans: inline_spans(text, cfg) });
                 push_blank(&mut out);
@@ -748,7 +822,7 @@ fn blocks(lines: &[&str], cfg: &Cfg) -> Vec<Line> {
         }
 
         // blockquote (one bar at this level; `> >` nests through recursion)
-        if t.starts_with('>') {
+        if t.starts_with('>') && depth < MAX_BLOCK_DEPTH {
             let mut inner: Vec<String> = Vec::new();
             while i < lines.len() {
                 let lt = lines[i].trim_start();
@@ -765,7 +839,7 @@ fn blocks(lines: &[&str], cfg: &Cfg) -> Vec<Line> {
                 }
             }
             let inner: Vec<&str> = inner.iter().map(String::as_str).collect();
-            let mut quoted = blocks(&inner, &cfg.narrow(2));
+            let mut quoted = blocks(&inner, &cfg.narrow(2), depth + 1);
             while matches!(quoted.last(), Some(Line::Blank)) {
                 quoted.pop();
             }
@@ -1054,8 +1128,8 @@ fn table_layout(lines: &[&str], start: usize, cfg: &Cfg) -> (Table, usize) {
     let mut widths: Vec<usize> = Vec::new();
     for c in 0..cols {
         let mut wmax = 3usize;
-        for ri in 0..cells.len() {
-            wmax = wmax.max(plain_width(&cells[ri][c]));
+        for row in &cells {
+            wmax = wmax.max(plain_width(&row[c]));
         }
         widths.push(wmax.min(60));
     }

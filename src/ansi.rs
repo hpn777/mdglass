@@ -61,7 +61,10 @@ fn in_table(table: &[(u32, u32)], u: u32) -> bool {
 pub fn char_width(c: char) -> usize {
     let u = c as u32;
     if u < 0x300 {
-        return (u != 0) as usize; // fast path for ASCII and Latin-1
+        if u < 0x20 || (0x7f..=0x9f).contains(&u) {
+            return 0; // C0/C1 control characters occupy no terminal columns
+        }
+        return 1; // fast path for printable ASCII and Latin-1
     }
     if in_table(ZERO, u) {
         0
@@ -70,6 +73,30 @@ pub fn char_width(c: char) -> usize {
     } else {
         1
     }
+}
+
+/// Remove ANSI/OSC escape sequences and raw C0/C1 control characters so
+/// untrusted markdown text (e.g. code fences) cannot inject terminal controls.
+pub fn sanitize_terminal_text(s: &str) -> String {
+    if !s.bytes().any(|b| !(0x20..0x7f).contains(&b)) {
+        return s.to_string();
+    }
+    let ch: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let mut sink = String::new();
+    let mut i = 0;
+    while i < ch.len() {
+        if ch[i] == '\u{1b}' {
+            copy_escape(&ch, &mut i, &mut sink);
+            sink.clear();
+            continue;
+        }
+        if !ch[i].is_control() {
+            out.push(ch[i]);
+        }
+        i += 1;
+    }
+    out
 }
 
 /// Byte ranges of maximal runs of double-width characters (CJK, emoji):

@@ -5,10 +5,11 @@
 // with buffer tags: an AdwToolbarView + header bar, an open dialog, in-buffer
 // find, zoom, next/prev file, and live reload when the file changes.
 
-use std::sync::OnceLock;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void, CStr, CString};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::SystemTime;
 
 use crate::ansi::char_width;
@@ -17,7 +18,8 @@ use crate::doc::{parse, spans_plain, spans_slice, spans_width, table_pieces, Cfg
 
 // ------------------------------------------------------------------ FFI ---
 
-extern "C" {
+#[link(name = "dl")]
+unsafe extern "C" {
     fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
 }
@@ -51,7 +53,7 @@ const PROVIDER_PRIORITY: c_uint = 600; // GTK_STYLE_PROVIDER_PRIORITY_APPLICATIO
 const WEIGHT_BOLD: c_int = 700;
 const STYLE_ITALIC: c_int = 2;
 const UNDERLINE_SINGLE: c_int = 1;
-const SEARCH_FLAGS: c_uint = 1 | 2; // TEXT_ONLY | CASE_INSENSITIVE
+const SEARCH_FLAGS: c_uint = 2 | 4; // GTK_TEXT_SEARCH_TEXT_ONLY | GTK_TEXT_SEARCH_CASE_INSENSITIVE
 const KEY_ESCAPE: c_uint = 0xff1b;
 const BASE_FONT_PX: f64 = 15.0;
 /// Heading font scales by level (index 0 unused). make_tags sets the tag
@@ -71,6 +73,7 @@ fn expect(handle: Ptr, what: &str) -> Result<Ptr, String> {
 }
 
 unsafe fn tf<T>(handle: Ptr, name: &str) -> Result<T, String> {
+    const { assert!(std::mem::size_of::<T>() == std::mem::size_of::<Ptr>()) };
     let cname = CString::new(name).unwrap();
     let p = dlsym(handle, cname.as_ptr());
     if p.is_null() {
@@ -82,6 +85,7 @@ unsafe fn tf<T>(handle: Ptr, name: &str) -> Result<T, String> {
 
 /// All C entry points we use. `g_signal_connect_data` takes plain handlers,
 /// which are then called as `handler(instance, signal-params..., user_data)`.
+#[allow(dead_code)] // test-hook-only bindings are unused when gui-test-hooks is disabled
 struct Lib {
     gtk_init_check: unsafe extern "C" fn() -> c_int,
     gtk_window_set_title: unsafe extern "C" fn(Ptr, *const c_char),
@@ -115,7 +119,7 @@ struct Lib {
     gtk_text_view_get_visible_rect: unsafe extern "C" fn(Ptr, *mut c_int),
     gtk_text_view_get_line_at_y: unsafe extern "C" fn(Ptr, *mut TextIter, c_int, *mut c_int),
     gtk_text_view_scroll_to_mark: unsafe extern "C" fn(Ptr, Ptr, f64, c_int, f64, f64),
-    gtk_text_buffer_create_child_anchor: unsafe extern "C" fn(Ptr, *const TextIter) -> Ptr,
+    gtk_text_buffer_create_child_anchor: unsafe extern "C" fn(Ptr, *mut TextIter) -> Ptr,
     gtk_text_view_add_child_at_anchor: unsafe extern "C" fn(Ptr, Ptr, Ptr),
     gtk_picture_new: unsafe extern "C" fn() -> Ptr,
     gtk_picture_set_paintable: unsafe extern "C" fn(Ptr, Ptr),
@@ -170,8 +174,8 @@ struct Lib {
     gtk_widget_set_margin_bottom: unsafe extern "C" fn(Ptr, c_int),
     gtk_widget_set_hexpand: unsafe extern "C" fn(Ptr, c_int),
     gtk_widget_set_vexpand: unsafe extern "C" fn(Ptr, c_int),
-    gtk_widget_grab_focus: unsafe extern "C" fn(Ptr),
-    gtk_widget_add_controller: unsafe extern "C" fn(Ptr, Ptr) -> c_uint,
+    gtk_widget_grab_focus: unsafe extern "C" fn(Ptr) -> c_int,
+    gtk_widget_add_controller: unsafe extern "C" fn(Ptr, Ptr),
     gtk_widget_get_display: unsafe extern "C" fn(Ptr) -> Ptr,
     gtk_widget_set_tooltip_text: unsafe extern "C" fn(Ptr, *const c_char),
     gtk_widget_create_pango_layout: unsafe extern "C" fn(Ptr, *const c_char) -> Ptr,
@@ -224,6 +228,7 @@ struct Lib {
     gtk_snapshot_new: unsafe extern "C" fn() -> Ptr,
     gdk_paintable_snapshot: unsafe extern "C" fn(Ptr, Ptr, f64, f64),
     gtk_snapshot_free_to_node: unsafe extern "C" fn(Ptr) -> Ptr,
+    gsk_render_node_unref: unsafe extern "C" fn(Ptr),
     gtk_native_get_renderer: unsafe extern "C" fn(Ptr) -> Ptr,
     gsk_renderer_render_texture: unsafe extern "C" fn(Ptr, Ptr, Ptr) -> Ptr,
     gdk_texture_save_to_png: unsafe extern "C" fn(Ptr, *const c_char) -> c_int,
@@ -232,10 +237,10 @@ struct Lib {
     gtk_editable_set_text: unsafe extern "C" fn(Ptr, *const c_char),
     g_action_group_activate_action: unsafe extern "C" fn(Ptr, *const c_char, Ptr),
     g_timeout_add: unsafe extern "C" fn(c_uint, Option<unsafe extern "C" fn(Ptr) -> c_int>, Ptr) -> c_uint,
-    g_signal_connect_data: unsafe extern "C" fn(Ptr, *const c_char, Ptr, Ptr, Ptr, c_ulong) -> c_ulong,
+    g_signal_connect_data: unsafe extern "C" fn(Ptr, *const c_char, Ptr, Ptr, Ptr, c_uint) -> c_ulong,
     g_menu_new: unsafe extern "C" fn() -> Ptr,
     g_menu_append: unsafe extern "C" fn(Ptr, *const c_char, *const c_char),
-    g_menu_append_submenu: unsafe extern "C" fn(Ptr, *const c_char, Ptr) -> c_uint,
+    g_menu_append_submenu: unsafe extern "C" fn(Ptr, *const c_char, Ptr),
     g_simple_action_new: unsafe extern "C" fn(*const c_char, Ptr) -> Ptr,
     g_action_map_add_action: unsafe extern "C" fn(Ptr, Ptr),
     g_application_run: unsafe extern "C" fn(Ptr, c_int, *mut *const c_char) -> c_int,
@@ -285,8 +290,8 @@ impl PictureLib {
 #[rustfmt::skip]
 fn load_lib() -> Result<Lib, String> {
     unsafe {
-        let gtk = expect(dlopen(c"libgtk-4.so.1".as_ptr(), RTLD_LAZY | RTLD_GLOBAL), "libgtk-4 (GNOME 42 or newer)")?;
-        let adw = expect(dlopen(c"libadwaita-1.so.0".as_ptr(), RTLD_LAZY | RTLD_GLOBAL), "libadwaita-1 (GNOME 42 or newer)")?;
+        let gtk = expect(dlopen(c"libgtk-4.so.1".as_ptr(), RTLD_LAZY | RTLD_GLOBAL), "libgtk-4 (GNOME 45 / GTK 4.12 or newer)")?;
+        let adw = expect(dlopen(c"libadwaita-1.so.0".as_ptr(), RTLD_LAZY | RTLD_GLOBAL), "libadwaita-1 (GNOME 45 / libadwaita 1.4 or newer)")?;
         let gobject = expect(dlopen(c"libgobject-2.0.so.0".as_ptr(), RTLD_LAZY | RTLD_GLOBAL), "libgobject-2.0")?;
         let gio = expect(dlopen(c"libgio-2.0.so.0".as_ptr(), RTLD_LAZY | RTLD_GLOBAL), "libgio-2.0")?;
         let glib = expect(dlopen(c"libglib-2.0.so.0".as_ptr(), RTLD_LAZY | RTLD_GLOBAL), "libglib-2.0")?;
@@ -342,7 +347,7 @@ fn load_lib() -> Result<Lib, String> {
             gtk_text_view_get_visible_rect: gs!("gtk_text_view_get_visible_rect", unsafe extern "C" fn(Ptr, *mut c_int)),
             gtk_text_view_get_line_at_y: gs!("gtk_text_view_get_line_at_y", unsafe extern "C" fn(Ptr, *mut TextIter, c_int, *mut c_int)),
             gtk_text_view_scroll_to_mark: gs!("gtk_text_view_scroll_to_mark", unsafe extern "C" fn(Ptr, Ptr, f64, c_int, f64, f64)),
-            gtk_text_buffer_create_child_anchor: gs!("gtk_text_buffer_create_child_anchor", unsafe extern "C" fn(Ptr, *const TextIter) -> Ptr),
+            gtk_text_buffer_create_child_anchor: gs!("gtk_text_buffer_create_child_anchor", unsafe extern "C" fn(Ptr, *mut TextIter) -> Ptr),
             gtk_text_view_add_child_at_anchor: gs!("gtk_text_view_add_child_at_anchor", unsafe extern "C" fn(Ptr, Ptr, Ptr)),
             gtk_picture_new: gs!("gtk_picture_new", unsafe extern "C" fn() -> Ptr),
             gtk_picture_set_paintable: gs!("gtk_picture_set_paintable", unsafe extern "C" fn(Ptr, Ptr)),
@@ -391,8 +396,8 @@ fn load_lib() -> Result<Lib, String> {
             gtk_widget_set_margin_bottom: gs!("gtk_widget_set_margin_bottom", unsafe extern "C" fn(Ptr, c_int)),
             gtk_widget_set_hexpand: gs!("gtk_widget_set_hexpand", unsafe extern "C" fn(Ptr, c_int)),
             gtk_widget_set_vexpand: gs!("gtk_widget_set_vexpand", unsafe extern "C" fn(Ptr, c_int)),
-            gtk_widget_grab_focus: gs!("gtk_widget_grab_focus", unsafe extern "C" fn(Ptr)),
-            gtk_widget_add_controller: gs!("gtk_widget_add_controller", unsafe extern "C" fn(Ptr, Ptr) -> c_uint),
+            gtk_widget_grab_focus: gs!("gtk_widget_grab_focus", unsafe extern "C" fn(Ptr) -> c_int),
+            gtk_widget_add_controller: gs!("gtk_widget_add_controller", unsafe extern "C" fn(Ptr, Ptr)),
             gtk_widget_get_display: gs!("gtk_widget_get_display", unsafe extern "C" fn(Ptr) -> Ptr),
             gtk_widget_set_tooltip_text: gs!("gtk_widget_set_tooltip_text", unsafe extern "C" fn(Ptr, *const c_char)),
             gtk_widget_create_pango_layout: gs!("gtk_widget_create_pango_layout", unsafe extern "C" fn(Ptr, *const c_char) -> Ptr),
@@ -444,6 +449,7 @@ fn load_lib() -> Result<Lib, String> {
             gtk_snapshot_new: gs!("gtk_snapshot_new", unsafe extern "C" fn() -> Ptr),
             gdk_paintable_snapshot: gs!("gdk_paintable_snapshot", unsafe extern "C" fn(Ptr, Ptr, f64, f64)),
             gtk_snapshot_free_to_node: gs!("gtk_snapshot_free_to_node", unsafe extern "C" fn(Ptr) -> Ptr),
+            gsk_render_node_unref: gs!("gsk_render_node_unref", unsafe extern "C" fn(Ptr)),
             gtk_native_get_renderer: gs!("gtk_native_get_renderer", unsafe extern "C" fn(Ptr) -> Ptr),
             gsk_renderer_render_texture: gs!("gsk_renderer_render_texture", unsafe extern "C" fn(Ptr, Ptr, Ptr) -> Ptr),
             gdk_texture_save_to_png: gs!("gdk_texture_save_to_png", unsafe extern "C" fn(Ptr, *const c_char) -> c_int),
@@ -452,10 +458,10 @@ fn load_lib() -> Result<Lib, String> {
             gtk_editable_set_text: gs!("gtk_editable_set_text", unsafe extern "C" fn(Ptr, *const c_char)),
             g_action_group_activate_action: gs!(gio "g_action_group_activate_action", unsafe extern "C" fn(Ptr, *const c_char, Ptr)),
             g_timeout_add: gs!(glib "g_timeout_add", unsafe extern "C" fn(c_uint, Option<unsafe extern "C" fn(Ptr) -> c_int>, Ptr) -> c_uint),
-            g_signal_connect_data: gs!(go "g_signal_connect_data", unsafe extern "C" fn(Ptr, *const c_char, Ptr, Ptr, Ptr, c_ulong) -> c_ulong),
+            g_signal_connect_data: gs!(go "g_signal_connect_data", unsafe extern "C" fn(Ptr, *const c_char, Ptr, Ptr, Ptr, c_uint) -> c_ulong),
             g_menu_new: gs!(gio "g_menu_new", unsafe extern "C" fn() -> Ptr),
             g_menu_append: gs!(gio "g_menu_append", unsafe extern "C" fn(Ptr, *const c_char, *const c_char)),
-            g_menu_append_submenu: gs!(gio "g_menu_append_submenu", unsafe extern "C" fn(Ptr, *const c_char, Ptr) -> c_uint),
+            g_menu_append_submenu: gs!(gio "g_menu_append_submenu", unsafe extern "C" fn(Ptr, *const c_char, Ptr)),
             g_simple_action_new: gs!(gio "g_simple_action_new", unsafe extern "C" fn(*const c_char, Ptr) -> Ptr),
             g_action_map_add_action: gs!(gio "g_action_map_add_action", unsafe extern "C" fn(Ptr, Ptr)),
             g_application_run: gs!(gio "g_application_run", unsafe extern "C" fn(Ptr, c_int, *mut *const c_char) -> c_int),
@@ -475,6 +481,7 @@ fn l() -> &'static Lib {
 
 // Loaded only when requested: a GTK build without printing must still open
 // documents (and must not affect the terminal backend).
+#[derive(Clone, Copy)]
 struct PrintLib {
     new: unsafe extern "C" fn() -> Ptr,
     set_unit: unsafe extern "C" fn(Ptr, c_int),
@@ -497,8 +504,15 @@ struct PrintLib {
     export_filename: unsafe extern "C" fn(Ptr, *const c_char),
 }
 
+static PRINT_LIB: OnceLock<Result<PrintLib, String>> = OnceLock::new();
+
 impl PrintLib {
     unsafe fn load() -> Result<Self, String> {
+        PRINT_LIB
+            .get_or_init(|| Self::load_uncached())
+            .clone()
+    }
+    unsafe fn load_uncached() -> Result<Self, String> {
         let h = expect(dlopen(c"libgtk-4.so.1".as_ptr(), RTLD_LAZY | RTLD_GLOBAL), "GTK printing")?;
         let go = expect(dlopen(c"libgobject-2.0.so.0".as_ptr(), RTLD_LAZY | RTLD_GLOBAL), "GObject")?;
         Ok(Self {
@@ -525,6 +539,7 @@ impl PrintLib {
     }
 }
 
+#[derive(Clone, Copy)]
 struct SaveLib {
     save: unsafe extern "C" fn(Ptr, Ptr, Ptr, Option<unsafe extern "C" fn(Ptr, Ptr, Ptr)>, Ptr),
     finish: unsafe extern "C" fn(Ptr, Ptr, *mut Ptr) -> Ptr,
@@ -536,8 +551,15 @@ struct SaveLib {
     release: unsafe extern "C" fn(Ptr),
 }
 
+static SAVE_LIB: OnceLock<Result<SaveLib, String>> = OnceLock::new();
+
 impl SaveLib {
     unsafe fn load() -> Result<Self, String> {
+        SAVE_LIB
+            .get_or_init(|| Self::load_uncached())
+            .clone()
+    }
+    unsafe fn load_uncached() -> Result<Self, String> {
         let gtk = expect(dlopen(c"libgtk-4.so.1".as_ptr(), RTLD_LAZY | RTLD_GLOBAL), "GTK PDF save dialog")?;
         let glib = expect(dlopen(c"libglib-2.0.so.0".as_ptr(), RTLD_LAZY | RTLD_GLOBAL), "GLib")?;
         let gio = expect(dlopen(c"libgio-2.0.so.0".as_ptr(), RTLD_LAZY | RTLD_GLOBAL), "GIO")?;
@@ -660,7 +682,7 @@ unsafe extern "C" fn output_draw(operation: Ptr, context: Ptr, page: c_int, data
 }
 
 unsafe extern "C" fn act_print(_: Ptr, _: Ptr, _: Ptr) {
-    start_output_settings(true);
+    let _ = output_guard(|| start_output_settings(true));
 }
 
 struct OutputOperation {
@@ -683,10 +705,7 @@ unsafe fn run_native_print(request: PdfSave, export: Option<&Path>) -> Result<()
         let window = if (l().gtk_window_get_application)(request.window).is_null() {
             std::ptr::null_mut()
         } else { request.window };
-        let api = match PrintLib::load() {
-            Ok(api) => api,
-            Err(e) => return Err(e),
-        };
+        let api = PrintLib::load()?;
         if let Some(path) = export { refuse_input_overwrite(&request, path)?; }
         use std::os::unix::ffi::OsStrExt;
         let export_filename = export.map(|path| CString::new(path.as_os_str().as_bytes()))
@@ -768,43 +787,46 @@ impl Drop for PdfSave {
 }
 
 unsafe extern "C" fn output_saved(dialog: Ptr, result: Ptr, data: Ptr) {
-    let mut state = Box::from_raw(data as *mut PdfSave);
-    if !output_guard(|| {
-        let mut error = std::ptr::null_mut();
-        let file = (state.api.finish)(dialog, result, &mut error);
-        if file.is_null() {
-            if !error.is_null() {
-                // GTK_DIALOG_ERROR_CANCELLED=1 / DISMISSED=2 and
-                // G_IO_ERROR_CANCELLED=19 are expected, silent outcomes.
-                let cancelled = (state.api.dismissed)(error, (state.api.dialog_domain)(), 1) != 0
-                    || (state.api.dismissed)(error, (state.api.dialog_domain)(), 2) != 0
-                    || (state.api.dismissed)(error, (state.api.io_domain)(), 19) != 0;
-                let message = output_error(error);
-                if !cancelled { output_message(state.application, "PDF export failed", &message); }
-            } else { output_message(state.application, "PDF export failed", "No destination was returned."); }
-            return;
-        }
-        if !error.is_null() { (l().g_error_free)(error); }
-        let path = (l().g_file_peek_path)(file);
-        let destination = if path.is_null() { Err("Choose a local file for PDF export.".to_string()) }
-            else {
-                // GFile paths need not be UTF-8 on Unix.
-                use std::os::unix::ffi::OsStrExt;
-                let path = Path::new(std::ffi::OsStr::from_bytes(CStr::from_ptr(path).to_bytes()));
-                refuse_input_overwrite(&state, path).map(|_| path.to_path_buf())
-            };
-        (l().g_object_unref)(file);
-        let outcome = destination.and_then(|path| start_pdf_worker(&mut state, path, false, false));
-        match outcome {
-            Ok(()) => {}
-            Err(e) => output_message(state.application, "PDF export failed", &e),
-        }
-    }) { output_message(state.application, "PDF export failed", "An unexpected error interrupted PDF export."); }
-    (l().g_object_unref)(dialog);
+    let _ = output_guard(|| {
+        let mut state = Box::from_raw(data as *mut PdfSave);
+        let application = state.application;
+        if !output_guard(|| {
+            let mut error = std::ptr::null_mut();
+            let file = (state.api.finish)(dialog, result, &mut error);
+            if file.is_null() {
+                if !error.is_null() {
+                    // GTK_DIALOG_ERROR_CANCELLED=1 / DISMISSED=2 and
+                    // G_IO_ERROR_CANCELLED=19 are expected, silent outcomes.
+                    let cancelled = (state.api.dismissed)(error, (state.api.dialog_domain)(), 1) != 0
+                        || (state.api.dismissed)(error, (state.api.dialog_domain)(), 2) != 0
+                        || (state.api.dismissed)(error, (state.api.io_domain)(), 19) != 0;
+                    let message = output_error(error);
+                    if !cancelled { output_message(state.application, "PDF export failed", &message); }
+                } else { output_message(state.application, "PDF export failed", "No destination was returned."); }
+                return;
+            }
+            if !error.is_null() { (l().g_error_free)(error); }
+            let path = (l().g_file_peek_path)(file);
+            let destination = if path.is_null() { Err("Choose a local file for PDF export.".to_string()) }
+                else {
+                    // GFile paths need not be UTF-8 on Unix.
+                    use std::os::unix::ffi::OsStrExt;
+                    let path = Path::new(std::ffi::OsStr::from_bytes(CStr::from_ptr(path).to_bytes()));
+                    refuse_input_overwrite(&state, path).map(|_| path.to_path_buf())
+                };
+            (l().g_object_unref)(file);
+            let outcome = destination.and_then(|path| start_pdf_worker(&mut state, path, false, false));
+            match outcome {
+                Ok(()) => {}
+                Err(e) => output_message(state.application, "PDF export failed", &e),
+            }
+        }) { output_message(application, "PDF export failed", "An unexpected error interrupted PDF export."); }
+        (l().g_object_unref)(dialog);
+    });
 }
 
 unsafe extern "C" fn act_export_pdf(_: Ptr, _: Ptr, _: Ptr) {
-    start_output_settings(false);
+    let _ = output_guard(|| start_output_settings(false));
 }
 
 fn refuse_input_overwrite(request: &PdfSave, path: &Path) -> Result<(), String> {
@@ -816,39 +838,55 @@ fn refuse_input_overwrite(request: &PdfSave, path: &Path) -> Result<(), String> 
 
 unsafe fn snapshot_output() -> Result<PdfSave, String> {
     if !document_open() { return Err("The document window is closed.".into()); }
-    let a = &*app();
-    let source = a.src_cache.clone().ok_or("Open a document before printing or exporting.")?;
-    let settings = a.output_settings.borrow().clone();
-    let current_path = if a.content.is_none() { a.files.get(a.idx).map(std::path::PathBuf::from) } else { None };
-    let api = SaveLib::load()?;
-    let window = (l().g_object_ref)(a.win);
-    let application = (l().g_object_ref)(a.app);
-    (api.hold)(application);
-    Ok(PdfSave { api, application, window, source, settings, current_path })
+    with_app(|a| {
+        let source = a.src_cache.clone().ok_or("Open a document before printing or exporting.")?;
+        let settings = a.output_settings.borrow().clone();
+        let current_path = if a.content.is_none() { a.files.get(a.idx).cloned() } else { None };
+        let api = SaveLib::load()?;
+        let window = (l().g_object_ref)(a.win);
+        let application = (l().g_object_ref)(a.app);
+        (api.hold)(application);
+        Ok(PdfSave { api, application, window, source, settings, current_path })
+    })
 }
 
 unsafe fn save_pdf_dialog(state: PdfSave) {
-        let dialog = (l().gtk_file_dialog_new)();
-        (state.api.name)(dialog, c"document.pdf".as_ptr());
-        let window = if (l().gtk_window_get_application)(state.window).is_null() {
-            std::ptr::null_mut()
-        } else { state.window };
-        let state = Box::new(state);
-        let save = state.api.save;
-        save(dialog, window, std::ptr::null_mut(), Some(output_saved), Box::into_raw(state) as Ptr);
+    let dialog = (l().gtk_file_dialog_new)();
+    let default_name = state
+        .current_path
+        .as_ref()
+        .and_then(|p| p.file_stem())
+        .map(|s| format!("{}.pdf", s.to_string_lossy()))
+        .filter(|s| !s.is_empty() && !s.contains('/'))
+        .unwrap_or_else(|| "document.pdf".to_string());
+    (state.api.name)(dialog, cstr(&default_name).as_ptr());
+    let window = if (l().gtk_window_get_application)(state.window).is_null() {
+        std::ptr::null_mut()
+    } else { state.window };
+    let state = Box::new(state);
+    let save = state.api.save;
+    save(dialog, window, std::ptr::null_mut(), Some(output_saved), Box::into_raw(state) as Ptr);
 }
 
 type SourceCallback = Option<unsafe extern "C" fn(Ptr) -> c_int>;
 type SourceDestroy = Option<unsafe extern "C" fn(Ptr)>;
 
+#[derive(Clone, Copy)]
 struct PdfWorkerLib {
     timeout: unsafe extern "C" fn(c_int, c_uint, SourceCallback, Ptr, SourceDestroy) -> c_uint,
     disconnect: unsafe extern "C" fn(Ptr, c_ulong),
     destroy: unsafe extern "C" fn(Ptr),
 }
 
+static PDF_WORKER_LIB: OnceLock<Result<PdfWorkerLib, String>> = OnceLock::new();
+
 impl PdfWorkerLib {
     unsafe fn load() -> Result<Self, String> {
+        PDF_WORKER_LIB
+            .get_or_init(|| Self::load_uncached())
+            .clone()
+    }
+    unsafe fn load_uncached() -> Result<Self, String> {
         let gtk = expect(dlopen(c"libgtk-4.so.1".as_ptr(), RTLD_LAZY | RTLD_GLOBAL), "GTK PDF progress")?;
         let glib = expect(dlopen(c"libglib-2.0.so.0".as_ptr(), RTLD_LAZY | RTLD_GLOBAL), "GLib")?;
         let go = expect(dlopen(c"libgobject-2.0.so.0".as_ptr(), RTLD_LAZY | RTLD_GLOBAL), "GObject")?;
@@ -883,6 +921,8 @@ impl Drop for PdfWorker {
         if self.clicked != 0 { (self.api.disconnect)(self.button, self.clicked); }
         if self.close != 0 { (self.api.disconnect)(self.window, self.close); }
         (self.api.destroy)(self.window);
+        (l().g_object_unref)(self.button);
+        (l().g_object_unref)(self.label);
         (l().g_object_unref)(self.window);
         (self.release)(self.application);
         (l().g_object_unref)(self.application);
@@ -910,35 +950,37 @@ unsafe extern "C" fn pdf_worker_free(data: Ptr) {
 }
 
 unsafe extern "C" fn pdf_worker_poll(data: Ptr) -> c_int {
-    let state = &*(data as *const PdfWorker);
     let mut keep = 0;
-    if !output_guard(|| {
-        use std::sync::mpsc::TryRecvError;
-        let outcome = match state.result.try_recv() {
-            Ok(result) => result,
-            Err(TryRecvError::Empty) => { keep = 1; return; }
-            Err(TryRecvError::Disconnected) => Err("PDF export worker stopped without a result.".into()),
-        };
-        match outcome {
-            Ok(warnings) => {
-                if state.scripted {
-                    eprintln!("mdglass-script: {} done ok", state.marker);
-                    for warning in warnings { eprintln!("mdglass-script: PDF warning: {warning}"); }
-                } else {
-                    for warning in warnings { eprintln!("mdglass: PDF warning: {warning}"); }
+    let _ = output_guard(|| {
+        let state = &*(data as *const PdfWorker);
+        if !output_guard(|| {
+            use std::sync::mpsc::TryRecvError;
+            let outcome = match state.result.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Empty) => { keep = 1; return; }
+                Err(TryRecvError::Disconnected) => Err("PDF export worker stopped without a result.".into()),
+            };
+            match outcome {
+                Ok(warnings) => {
+                    if state.scripted {
+                        eprintln!("mdglass-script: {} done ok", state.marker);
+                        for warning in warnings { eprintln!("mdglass-script: PDF warning: {warning}"); }
+                    } else {
+                        for warning in warnings { eprintln!("mdglass: PDF warning: {warning}"); }
+                    }
+                }
+                Err(e) if e == "PDF export cancelled" => {
+                    if state.scripted { eprintln!("mdglass-script: {} done cancelled", state.marker); }
+                }
+                Err(e) => {
+                    if state.scripted { eprintln!("mdglass-script: {} FAILED: {e}", state.marker); }
+                    output_message(state.application, "PDF export failed", &e);
                 }
             }
-            Err(e) if e == "PDF export cancelled" => {
-                if state.scripted { eprintln!("mdglass-script: {} done cancelled", state.marker); }
-            }
-            Err(e) => {
-                if state.scripted { eprintln!("mdglass-script: {} FAILED: {e}", state.marker); }
-                output_message(state.application, "PDF export failed", &e);
-            }
+        }) {
+            output_message(state.application, "PDF export failed", "Could not receive the PDF export result.");
         }
-    }) {
-        output_message(state.application, "PDF export failed", "Could not receive the PDF export result.");
-    }
+    });
     keep // GLib calls pdf_worker_free when this returns G_SOURCE_REMOVE (0)
 }
 
@@ -961,33 +1003,42 @@ unsafe fn start_pdf_worker(request: &mut PdfSave, path: std::path::PathBuf, imme
               l().gtk_widget_set_margin_top, l().gtk_widget_set_margin_bottom] { f(content, 24); }
     let label = (l().gtk_label_new)(c"Exporting PDF…".as_ptr());
     let button = (l().gtk_button_new_with_label)(c"Cancel".as_ptr());
+    // Ref child widgets too so Drop / cancel never touch freed pointers if the window is externally disposed.
+    (l().g_object_ref)(label);
+    (l().g_object_ref)(button);
     (l().gtk_box_append)(content, label);
     (l().gtk_box_append)(content, button);
     (l().adw_application_window_set_content)(window, content);
-    let mut state = Box::new(PdfWorker { api, application, release: request.api.release,
+    // Box::into_raw FIRST so moving Box never invalidates the pointer stored in GTK signals.
+    let raw = Box::into_raw(Box::new(PdfWorker {
+        api, application, release: request.api.release,
         window, label, button, clicked: 0, close: 0, cancel, result, scripted,
-        marker: if immediate_cancel { "pdf-cancel" } else { "pdf-async" } });
-    let data = &mut *state as *mut PdfWorker as Ptr;
-    state.clicked = (l().g_signal_connect_data)(button, c"clicked".as_ptr(),
+        marker: if immediate_cancel { "pdf-cancel" } else { "pdf-async" },
+    }));
+    let data = raw as Ptr;
+    (*raw).clicked = (l().g_signal_connect_data)(button, c"clicked".as_ptr(),
         cbptr::<unsafe extern "C" fn(Ptr, Ptr)>(pdf_worker_cancel), data, std::ptr::null_mut(), 0);
-    state.close = (l().g_signal_connect_data)(window, c"close-request".as_ptr(),
+    (*raw).close = (l().g_signal_connect_data)(window, c"close-request".as_ptr(),
         cbptr::<unsafe extern "C" fn(Ptr, Ptr) -> c_int>(pdf_worker_close), data, std::ptr::null_mut(), 0);
     if immediate_cancel { cancel_pdf_worker(data); }
-    // The worker owns only Rust data. Loading/rendering Cairo/Pango objects
-    // happens on this thread; no GTK objects or pointers cross the boundary.
-    std::thread::Builder::new().name("mdglass-pdf".into()).spawn(move || {
+    // The worker owns only Rust data. Each thread creates its own private PangoFontMap.
+    if let Err(e) = std::thread::Builder::new().name("mdglass-pdf".into()).spawn(move || {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             crate::output::export_pdf(&source, &path, &settings)
         })).unwrap_or_else(|_| Err("PDF export worker panicked.".into()));
         let _ = sender.send(outcome);
-    }).map_err(|e| format!("Could not start PDF export: {e}"))?;
+    }) {
+        drop(Box::from_raw(raw));
+        return Err(format!("Could not start PDF export: {e}"));
+    }
     (l().gtk_window_present)(window);
-    let timeout = state.api.timeout;
-    timeout(0, 50, Some(pdf_worker_poll), Box::into_raw(state) as Ptr, Some(pdf_worker_free));
+    (api.timeout)(0, 50, Some(pdf_worker_poll), data, Some(pdf_worker_free));
     Ok(())
 }
 
 // Keep optional settings widgets out of the core GUI symbol requirements.
+#[derive(Clone, Copy)]
+#[allow(dead_code)] // `response` is only invoked by the gui-test-hooks script runner
 struct OutputFormLib {
     dialog: unsafe extern "C" fn() -> Ptr,
     button: unsafe extern "C" fn(Ptr, *const c_char, c_int) -> Ptr,
@@ -1005,8 +1056,15 @@ struct OutputFormLib {
     check_get: unsafe extern "C" fn(Ptr) -> c_int,
 }
 
+static OUTPUT_FORM_LIB: OnceLock<Result<OutputFormLib, String>> = OnceLock::new();
+
 impl OutputFormLib {
     unsafe fn load() -> Result<Self, String> {
+        OUTPUT_FORM_LIB
+            .get_or_init(|| Self::load_uncached())
+            .clone()
+    }
+    unsafe fn load_uncached() -> Result<Self, String> {
         let h = expect(dlopen(c"libgtk-4.so.1".as_ptr(), RTLD_LAZY | RTLD_GLOBAL), "GTK output settings")?;
         Ok(Self {
             dialog: tf(h, "gtk_dialog_new")?, button: tf(h, "gtk_dialog_add_button")?,
@@ -1022,6 +1080,7 @@ impl OutputFormLib {
 }
 
 struct OutputForm {
+    #[allow(dead_code)]
     dialog: Ptr,
     api: OutputFormLib,
     request: Option<PdfSave>,
@@ -1032,61 +1091,82 @@ struct OutputForm {
     error: Ptr,
 }
 
-// Main-thread-only test hook. The closure notifier clears this before the
-// form allocation is freed; production callbacks never depend on it or APP.
-static mut OUTPUT_FORM: *mut OutputForm = std::ptr::null_mut();
+thread_local! {
+    // Main-thread-only test hook. Cleared before the form allocation is freed.
+    static OUTPUT_FORM: Cell<*mut OutputForm> = const { Cell::new(std::ptr::null_mut()) };
+}
 
 unsafe extern "C" fn output_form_free(data: Ptr, _: Ptr) {
-    if OUTPUT_FORM == data as *mut OutputForm { OUTPUT_FORM = std::ptr::null_mut(); }
-    let _ = output_guard(|| { drop(Box::from_raw(data as *mut OutputForm)); });
+    let _ = output_guard(|| {
+        OUTPUT_FORM.with(|slot| {
+            if slot.get() == data as *mut OutputForm {
+                slot.set(std::ptr::null_mut());
+            }
+        });
+        drop(Box::from_raw(data as *mut OutputForm));
+    });
 }
 
 unsafe extern "C" fn output_form_response(dialog: Ptr, response: c_int, data: Ptr) {
-    let state = &mut *(data as *mut OutputForm);
-    let Some(request) = state.request.as_ref() else { return; };
-    let application = (l().g_object_ref)(request.application);
-    let destroy = state.api.destroy;
-    let mut dialog_live = true;
-    if !output_guard(|| {
-        if response != -3 { dialog_live = false; destroy(dialog); return; } // GTK_RESPONSE_ACCEPT
-        use crate::output::{Paper, FitMode};
-        let mut settings = state.request.as_ref().unwrap().settings.clone();
-        settings.paper = match (state.api.selected)(state.paper) { 1 => Paper::Letter, 2 => Paper::A3, 3 => Paper::Legal, _ => Paper::A4 };
-        settings.landscape = (state.api.selected)(state.orientation) == 1;
-        settings.margin = (state.api.spin_get)(state.margin);
-        settings.font_size = (state.api.spin_get)(state.font);
-        settings.overlap = (state.api.spin_get)(state.overlap);
-        let mode = |widget| match (state.api.selected)(widget) { 1 => FitMode::Fit, 2 => FitMode::Tile, _ => FitMode::Auto };
-        settings.table_mode = mode(state.table);
-        settings.diagram_mode = mode(state.diagram);
-        settings.repeat_first_column = (state.api.check_get)(state.repeat) != 0;
-        settings.diagrams = (state.api.check_get)(state.diagrams) != 0;
-        settings.page_size_override = None;
-        if let Err(e) = settings.validate() {
-            (l().gtk_label_set_text)(state.error, cstr(&e).as_ptr());
-            return;
+    let _ = output_guard(|| {
+        let ptr = data as *mut OutputForm;
+        let (application, destroy) = {
+            let state = &*ptr;
+            let Some(request) = state.request.as_ref() else { return; };
+            ((l().g_object_ref)(request.application), state.api.destroy)
+        };
+        let mut dialog_live = true;
+        if !output_guard(|| {
+            if response != -3 {
+                // No `&mut OutputForm` is live across destroy(dialog), which
+                // synchronously triggers output_form_free.
+                dialog_live = false;
+                destroy(dialog);
+                return;
+            } // GTK_RESPONSE_ACCEPT
+            let accepted: Option<(PdfSave, bool)> = {
+                let state = &mut *ptr;
+                use crate::output::{Paper, FitMode};
+                let mut settings = state.request.as_ref().unwrap().settings.clone();
+                settings.paper = match (state.api.selected)(state.paper) { 1 => Paper::Letter, 2 => Paper::A3, 3 => Paper::Legal, _ => Paper::A4 };
+                settings.landscape = (state.api.selected)(state.orientation) == 1;
+                settings.margin = (state.api.spin_get)(state.margin);
+                settings.font_size = (state.api.spin_get)(state.font);
+                settings.overlap = (state.api.spin_get)(state.overlap);
+                let mode = |widget| match (state.api.selected)(widget) { 1 => FitMode::Fit, 2 => FitMode::Tile, _ => FitMode::Auto };
+                settings.table_mode = mode(state.table);
+                settings.diagram_mode = mode(state.diagram);
+                settings.repeat_first_column = (state.api.check_get)(state.repeat) != 0;
+                settings.diagrams = (state.api.check_get)(state.diagrams) != 0;
+                settings.page_size_override = None;
+                if let Err(e) = settings.validate() {
+                    (l().gtk_label_set_text)(state.error, cstr(&e).as_ptr());
+                    None
+                } else {
+                    *state.preferences.borrow_mut() = settings.clone();
+                    let mut request = state.request.take().unwrap();
+                    request.settings = settings;
+                    Some((request, state.print))
+                }
+            };
+            let Some((request, print)) = accepted else { return; };
+            // Borrow of `OutputForm` ended above; destroy may now safely free it.
+            dialog_live = false;
+            destroy(dialog);
+            if print {
+                if let Err(e) = run_native_print(request, None) { output_message(application, "Print failed", &e); }
+            } else { save_pdf_dialog(request); }
+        }) {
+            output_message(application, "Output failed", "An unexpected error interrupted output settings.");
+            if dialog_live { destroy(dialog); }
         }
-        *state.preferences.borrow_mut() = settings.clone();
-        let mut request = state.request.take().unwrap();
-        request.settings = settings;
-        let print = state.print;
-        // Destroy may free state through the signal closure notifier. Never
-        // use state again, including during nested native print dispatch.
-        dialog_live = false;
-        destroy(dialog);
-        if print {
-            if let Err(e) = run_native_print(request, None) { output_message(application, "Print failed", &e); }
-        } else { save_pdf_dialog(request); }
-    }) {
-        output_message(application, "Output failed", "An unexpected error interrupted output settings.");
-        if dialog_live { destroy(dialog); }
-    }
-    (l().g_object_unref)(application);
+        (l().g_object_unref)(application);
+    });
 }
 
 unsafe fn start_output_settings(print: bool) {
     if !document_open() { return; }
-    let application = (*app()).app;
+    let (application, preferences) = with_app(|a| (a.app, a.output_settings.clone()));
     if !output_guard(|| {
         let request = match snapshot_output() {
             Ok(r) => r, Err(e) => { output_message(application, "Output unavailable", &e); return; }
@@ -1094,7 +1174,6 @@ unsafe fn start_output_settings(print: bool) {
         let api = match OutputFormLib::load() {
             Ok(a) => a, Err(e) => { output_message(application, "Output unavailable", &e); return; }
         };
-        let preferences = (*app()).output_settings.clone();
         let dialog = (api.dialog)();
         (l().gtk_window_set_title)(dialog, if print { c"Print settings".as_ptr() } else { c"PDF export settings".as_ptr() });
         (l().gtk_window_set_default_size)(dialog, 560, 600);
@@ -1167,7 +1246,7 @@ unsafe fn start_output_settings(print: bool) {
         let state = Box::new(OutputForm { dialog, api, request: Some(request), preferences, print,
             paper, orientation, margin, font, table, diagram, overlap, repeat, diagrams, error });
         let state = Box::into_raw(state);
-        OUTPUT_FORM = state;
+        OUTPUT_FORM.with(|slot| slot.set(state));
         (l().g_signal_connect_data)(dialog, c"response".as_ptr(),
             cbptr::<unsafe extern "C" fn(Ptr, c_int, Ptr)>(output_form_response), state as Ptr,
             cbptr::<unsafe extern "C" fn(Ptr, Ptr)>(output_form_free), 0);
@@ -1195,10 +1274,11 @@ struct App {
     zoom: f64,
     /// real pixel width of one monospace column at the current zoom, 0 until measured
     mono_px: f64,
-    files: Vec<String>,
+    files: Vec<PathBuf>,
     idx: usize,
     content: Option<String>, // set when the document came from stdin
     mtime: Option<SystemTime>,
+    first_load_tries: u32,
     /// last rendered source and the column budget it was rendered with, so
     /// resizes and zoom changes re-lay out without re-reading the file
     src_cache: Option<String>,
@@ -1262,15 +1342,47 @@ impl App {
     }
 }
 
-static mut APP: *mut App = std::ptr::null_mut();
-
-#[inline]
-unsafe fn app() -> *mut App {
-    APP
+impl Drop for App {
+    fn drop(&mut self) {
+        unsafe {
+            for (_, (_, pb)) in self.raster_cache.drain() {
+                if !pb.is_null() {
+                    (l().g_object_unref)(pb);
+                }
+            }
+            for ptr in [self.wlayout, self.dialog, self.css, self.status, self.view] {
+                if !ptr.is_null() {
+                    (l().g_object_unref)(ptr);
+                }
+            }
+        }
+    }
 }
 
-unsafe fn document_open() -> bool {
-    !APP.is_null() && !(*APP).closed && !(*APP).win.is_null()
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+}
+
+fn with_app<R>(f: impl FnOnce(&App) -> R) -> R {
+    APP.with(|cell| {
+        let borrow = cell.borrow();
+        f(borrow.as_ref().expect("App not initialized"))
+    })
+}
+
+fn with_app_mut<R>(f: impl FnOnce(&mut App) -> R) -> R {
+    APP.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        f(borrow.as_mut().expect("App not initialized"))
+    })
+}
+
+fn document_open() -> bool {
+    APP.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .is_some_and(|a| !a.closed && !a.win.is_null())
+    })
 }
 
 fn cstr(s: &str) -> CString {
@@ -1303,22 +1415,26 @@ unsafe fn connect(o: Ptr, signal: &str, cb: Ptr) {
         o,
         s.as_ptr(),
         cb,
-        APP as Ptr,
+        std::ptr::null_mut(),
         std::ptr::null_mut(),
         0,
     );
 }
 
-/// Reinterpret a concrete `extern "C"` handler as a GObject callback pointer.
-fn cbptr<T>(f: T) -> Ptr {
-    unsafe { std::mem::transmute_copy(&f) }
+/// Reinterpret a concrete `extern "C"` fn pointer as a GObject callback pointer.
+///
+/// # Safety
+/// `T` must be a concrete `extern "C"` function pointer type matching the C signal signature.
+unsafe fn cbptr<T>(f: T) -> Ptr {
+    const { assert!(std::mem::size_of::<T>() == std::mem::size_of::<Ptr>()) };
+    std::mem::transmute_copy(&f)
 }
 
 // ------------------------------------------------------------ text tags ---
 
-unsafe fn tag(name: &str) -> Ptr {
+unsafe fn tag(a: &App, name: &str) -> Ptr {
     let n = cstr(name);
-    (l().gtk_text_buffer_create_tag)((*app()).buffer, n.as_ptr(), std::ptr::null())
+    (l().gtk_text_buffer_create_tag)(a.buffer, n.as_ptr(), std::ptr::null())
 }
 
 /// Tag name `fit_tag` registers for the letter-spacing value `sp` (the same
@@ -1332,12 +1448,11 @@ fn fit_name(sp: i64) -> String {
 /// exactly its nominal width, and everything after it lands back on the
 /// column grid. Spacing is absolute px, so one tag per value stays correct
 /// across zoom — a relayout recomputes `sp` and fetches or creates that tag.
-unsafe fn fit_tag(sp: i64) -> Ptr {
-    let a = &mut *app();
+unsafe fn fit_tag(a: &mut App, sp: i64) -> Ptr {
     if let Some(&t) = a.fit_tags.get(&sp) {
         return t;
     }
-    let t = tag(&fit_name(sp));
+    let t = tag(a, &fit_name(sp));
     if !t.is_null() {
         set_i(t, "letter-spacing", sp as c_int);
         set_i(t, "letter-spacing-set", 1);
@@ -1346,34 +1461,34 @@ unsafe fn fit_tag(sp: i64) -> Ptr {
     t
 }
 
-unsafe fn make_tags() {
+unsafe fn make_tags(a: &mut App) {
     let above: [c_int; 7] = [0, 14, 12, 10, 8, 8, 8];
     for lvl in 1..=6 {
-        let t = tag(&format!("h{lvl}"));
+        let t = tag(a, &format!("h{lvl}"));
         set_i(t, "weight", WEIGHT_BOLD);
         set_f(t, "scale", HEAD_SCALES[lvl]);
         set_i(t, "pixels-above-lines", above[lvl]);
         set_i(t, "pixels-below-lines", 2);
         // continuation lines of a pre-wrapped heading: same face, no gap above
-        let t = tag(&format!("h{lvl}c"));
+        let t = tag(a, &format!("h{lvl}c"));
         set_i(t, "weight", WEIGHT_BOLD);
         set_f(t, "scale", HEAD_SCALES[lvl]);
         set_i(t, "pixels-below-lines", 2);
     }
-    set_i(tag("bold"), "weight", WEIGHT_BOLD);
-    set_i(tag("italic"), "style", STYLE_ITALIC);
-    set_i(tag("strike"), "strikethrough", 1);
-    set_i(tag("under"), "underline", UNDERLINE_SINGLE);
+    set_i(tag(a, "bold"), "weight", WEIGHT_BOLD);
+    set_i(tag(a, "italic"), "style", STYLE_ITALIC);
+    set_i(tag(a, "strike"), "strikethrough", 1);
+    set_i(tag(a, "under"), "underline", UNDERLINE_SINGLE);
 
-    let t = tag("role-code");
+    let t = tag(a, "role-code");
     set_s(t, "family", MONO_FAMILY);
     set_s(t, "background", "rgba(127,127,127,0.18)");
     set_i(t, "background-set", 1);
 
-    let t = tag("role-link");
+    let t = tag(a, "role-link");
     set_i(t, "foreground-set", 1);
     set_i(t, "underline", UNDERLINE_SINGLE);
-    (*app()).ctags.push((t, "#1c71d8", "#78aeed"));
+    a.ctags.push((t, "#1c71d8", "#78aeed"));
 
     // colored tags carry light and dark Adwaita palette colors, applied by
     // apply_theme_colors and updated live on the style manager's notify::dark
@@ -1382,51 +1497,53 @@ unsafe fn make_tags() {
          ("role-bullet", "#e66100", "#ffa348"), ("role-image", "#613583", "#d56199"),
          ("role-done", "#26a269", "#2ec27e"), ("role-bar", "#1c71d8", "#3584e4")]
     {
-        let t = tag(name);
+        let t = tag(a, name);
         set_i(t, "foreground-set", 1);
-        (*app()).ctags.push((t, light, dark));
+        a.ctags.push((t, light, dark));
     }
 
     // pinned family wherever columns must line up (see col_px and measure_mono)
-    set_s(tag("lead"), "family", MONO_FAMILY);
+    set_s(tag(a, "lead"), "family", MONO_FAMILY);
 
-    let t = tag("mono");
+    let t = tag(a, "mono");
     set_s(t, "family", MONO_FAMILY);
 
     // rules are drawn as a line of `─` (see emit): GTK paints no paragraph
     // background on an empty line, so the old shaded-band rule never showed
-    let t = tag("rule");
+    let t = tag(a, "rule");
     set_i(t, "pixels-above-lines", 8);
     set_i(t, "pixels-below-lines", 8);
 
-    let t = tag("hit");
+    let t = tag(a, "hit");
     set_s(t, "background", "rgba(246,201,83,0.45)");
     set_i(t, "background-set", 1);
 
-    apply_theme_colors();
+    apply_theme_colors(a);
 }
 
 /// Paint the current Adwaita light/dark palette onto the registered colored
 /// tags. Tag properties are live: the notify::dark handler repaints the whole
 /// buffer by just updating the tags, with no re-render.
-unsafe fn apply_theme_colors() {
+unsafe fn apply_theme_colors(a: &App) {
     let is_dark = (l().adw_style_manager_get_dark)((l().adw_style_manager_get_default)()) != 0;
-    for (t, light, dark) in (*app()).ctags.iter().copied() {
+    for (t, light, dark) in a.ctags.iter().copied() {
         set_s(t, "foreground", if is_dark { dark } else { light });
     }
 }
 
 // style manager notify::dark handler: (instance, param-spec, user_data).
 unsafe extern "C" fn on_dark_changed(_: Ptr, _: Ptr, _: Ptr) {
-    if !document_open() { return; }
-    unsafe {
-        apply_theme_colors();
-        // tags repaint live, but a picture's palette is baked in at render
-        // time: re-emit the document when it shows any
-        if (*app()).has_diagrams && (*app()).src_cache.is_some() {
-            relayout_cached();
-        }
-    }
+    let _ = output_guard(|| {
+        if !document_open() { return; }
+        with_app_mut(|a| {
+            apply_theme_colors(a);
+            // tags repaint live, but a picture's palette is baked in at render
+            // time: re-emit the document when it shows any
+            if a.has_diagrams && a.src_cache.is_some() {
+                relayout_cached(a);
+            }
+        });
+    });
 }
 
 /// Measure the real pixel width of one monospace column at the current zoom:
@@ -1434,10 +1551,10 @@ unsafe extern "C" fn on_dark_changed(_: Ptr, _: Ptr, _: Ptr) {
 /// pinned family list, the zoom size, unrounded Pango units). Called from
 /// apply_css so margins and budgets follow every zoom change; a failed
 /// measurement keeps the previous value (col_px falls back before the first).
-unsafe fn measure_mono() {
-    let w = mono_run_px(&"0".repeat(200), false);
+unsafe fn measure_mono(a: &mut App) {
+    let w = mono_run_px(a, &"0".repeat(200), false);
     if w.is_finite() && w > 0.0 {
-        (*app()).mono_px = w / 200.0;
+        a.mono_px = w / 200.0;
     }
 }
 
@@ -1446,8 +1563,8 @@ unsafe fn measure_mono() {
 /// CSS zoom size implies. Width in pixels, unrounded (`get_size` returns Pango
 /// units, 1/1024 px; `get_pixel_size` would round). NaN on any failure —
 /// callers treat NaN as "skip fitting", never panic.
-unsafe fn mono_run_px(text: &str, bold: bool) -> f64 {
-    let view = (*app()).view;
+unsafe fn mono_run_px(a: &App, text: &str, bold: bool) -> f64 {
+    let view = a.view;
     if view.is_null() {
         return f64::NAN;
     }
@@ -1461,7 +1578,7 @@ unsafe fn mono_run_px(text: &str, bold: bool) -> f64 {
         (l().g_object_unref)(layout);
         return f64::NAN;
     }
-    (l().pango_font_description_set_absolute_size)(desc, BASE_FONT_PX * (*app()).zoom * 1024.0);
+    (l().pango_font_description_set_absolute_size)(desc, BASE_FONT_PX * a.zoom * 1024.0);
     if bold {
         (l().pango_font_description_set_weight)(desc, WEIGHT_BOLD); // header cells render bold
     }
@@ -1475,12 +1592,12 @@ unsafe fn mono_run_px(text: &str, bold: bool) -> f64 {
 }
 
 /// Width of one monospace column at the current zoom, in pixels.
-unsafe fn col_px() -> f64 {
-    let m = (*app()).mono_px;
+fn col_px(a: &App) -> f64 {
+    let m = a.mono_px;
     if m > 1.0 {
         m
     } else {
-        BASE_FONT_PX * (*app()).zoom * MONO_ADVANCE // before the first measure_mono()
+        BASE_FONT_PX * a.zoom * MONO_ADVANCE // before the first measure_mono()
     }
 }
 
@@ -1489,8 +1606,8 @@ unsafe fn col_px() -> f64 {
 /// counts convert to pixels exactly. A negative Pango indent keeps the first
 /// line at the margin and indents the wrapped lines, so quote bars and
 /// bullets hang to the left of the text they introduce.
-unsafe fn set_margins(t: Ptr, depth: usize, indent: usize, hanging: usize, code: bool) {
-    let px = col_px();
+unsafe fn set_margins(a: &App, t: Ptr, depth: usize, indent: usize, hanging: usize, code: bool) {
+    let px = col_px(a);
     let cols = |n: usize| (n as f64 * px).round() as c_int;
     set_i(t, "accumulative-margin", 1);
     if code {
@@ -1505,16 +1622,15 @@ unsafe fn set_margins(t: Ptr, depth: usize, indent: usize, hanging: usize, code:
     }
 }
 
-unsafe fn ensure_margin(name: String, depth: usize, indent: usize, hanging: usize, code: bool) -> String {
-    let a = &mut *app();
+unsafe fn ensure_margin(a: &mut App, name: String, depth: usize, indent: usize, hanging: usize, code: bool) -> String {
     if !a.ptags.contains_key(&name) {
-        let t = tag(&name);
+        let t = tag(a, &name);
         if code {
             set_s(t, "family", MONO_FAMILY);
             set_s(t, "paragraph-background", "rgba(127,127,127,0.11)");
             set_i(t, "paragraph-background-set", 1);
         }
-        set_margins(t, depth, indent, hanging, code);
+        set_margins(a, t, depth, indent, hanging, code);
         a.ptags.insert(name.clone(), (t, depth, indent, hanging, code));
     }
     name
@@ -1522,21 +1638,21 @@ unsafe fn ensure_margin(name: String, depth: usize, indent: usize, hanging: usiz
 
 /// Code-block tag per blockquote depth (one shaded block; bars sit in the
 /// text at the margin, so the block itself needs no left inset).
-unsafe fn ensure_cb(depth: usize) -> String {
-    ensure_margin(format!("cb{depth}"), depth, 0, 0, true)
+unsafe fn ensure_cb(a: &mut App, depth: usize) -> String {
+    ensure_margin(a, format!("cb{depth}"), depth, 0, 0, true)
 }
 
 /// Paragraph margins per (quote depth, indent, hanging).
-unsafe fn ensure_para_tag(depth: usize, indent: usize, hanging: usize) -> Option<String> {
+unsafe fn ensure_para_tag(a: &mut App, depth: usize, indent: usize, hanging: usize) -> Option<String> {
     if depth == 0 && indent == 0 && hanging == 0 {
         return None;
     }
-    Some(ensure_margin(format!("p{depth}-{indent}-{hanging}"), depth, indent, hanging, false))
+    Some(ensure_margin(a, format!("p{depth}-{indent}-{hanging}"), depth, indent, hanging, false))
 }
 
 // ------------------------------------------------------------- rendering ---
 
-unsafe fn insert_text(text: &str, tags: &[String]) {
+unsafe fn insert_text(a: &mut App, text: &str, tags: &[String]) {
     if text.is_empty() {
         return;
     }
@@ -1549,7 +1665,6 @@ unsafe fn insert_text(text: &str, tags: &[String]) {
     } else {
         text
     };
-    let a = &mut *app();
     a.emit_off += text.chars().count() as c_int;
     let mut it = TextIter::default();
     (l().gtk_text_buffer_get_end_iter)(a.buffer, &mut it);
@@ -1641,13 +1756,13 @@ fn fit_spacing(text: &str, target: f64, measured: f64) -> Option<i64> {
 /// a failed measurement, a sub-pixel gap, or a tag that could not be
 /// created. Callers then behave exactly as before. `bold` measures the way a
 /// table header renders.
-unsafe fn fit_run(text: &str, target: f64, bold: bool) -> Option<String> {
+unsafe fn fit_run(a: &mut App, text: &str, target: f64, bold: bool) -> Option<String> {
     if text.is_empty() || !suspect(text) {
         return None;
     }
-    let sp = fit_spacing(text, target, mono_run_px(text, bold))?;
+    let sp = fit_spacing(text, target, mono_run_px(a, text, bold))?;
     let name = fit_name(sp);
-    (!fit_tag(sp).is_null()).then_some(name)
+    (!fit_tag(a, sp).is_null()).then_some(name)
 }
 
 /// Insert one code line, letter-spacing each wide run (CJK, emoji) to exactly
@@ -1655,39 +1770,40 @@ unsafe fn fit_run(text: &str, target: f64, bold: bool) -> Option<String> {
 /// falls back. Plain segments keep the current tags and the runs stay in
 /// insertion order; with nothing to fit the line is inserted in one call,
 /// byte-identical to the pre-Phase-3 fast path.
-unsafe fn emit_code_line(line: &str, tags: &[String]) {
+unsafe fn emit_code_line(a: &mut App, line: &str, tags: &[String]) {
     let mut fixes: Vec<(usize, usize, String)> = Vec::new(); // byte range -> fit tag
-    for (a, b) in crate::ansi::wide_runs(line) {
-        let run = &line[a..b];
+    let cpx = col_px(a);
+    for (a_off, b_off) in crate::ansi::wide_runs(line) {
+        let run = &line[a_off..b_off];
         // a wide run is suspect by construction; fit_run re-checks and skips
         // anything it cannot measure
-        if let Some(name) = fit_run(run, 2.0 * run.chars().count() as f64 * col_px(), false) {
-            fixes.push((a, b, name));
+        if let Some(name) = fit_run(a, run, 2.0 * run.chars().count() as f64 * cpx, false) {
+            fixes.push((a_off, b_off, name));
         }
     }
     if fixes.is_empty() {
-        insert_text(line, tags);
+        insert_text(a, line, tags);
         return;
     }
     let mut pos = 0usize;
-    for (a, b, name) in fixes {
-        insert_text(&line[pos..a], tags);
+    for (a_off, b_off, name) in fixes {
+        insert_text(a, &line[pos..a_off], tags);
         let mut rt = tags.to_vec();
         rt.push(name);
-        insert_text(&line[a..b], &rt);
-        pos = b;
+        insert_text(a, &line[a_off..b_off], &rt);
+        pos = b_off;
     }
-    insert_text(&line[pos..], tags);
+    insert_text(a, &line[pos..], tags);
 }
 
 /// Insert spans; the first `lead` columns (list bullet, task box) and the
 /// quote bars are set in monospace so the hanging indent lines up exactly.
-unsafe fn emit_spans(spans: &[Span], base: &[String], depth: usize, lead: usize) {
+unsafe fn emit_spans(a: &mut App, spans: &[Span], base: &[String], depth: usize, lead: usize) {
     if depth > 0 {
         let mut bt = base.to_vec();
         bt.push("role-bar".into());
         bt.push("lead".into());
-        insert_text(&bar_text(depth), &bt);
+        insert_text(a, &bar_text(depth), &bt);
     }
     let mut col = 0usize;
     for s in spans {
@@ -1697,7 +1813,7 @@ unsafe fn emit_spans(spans: &[Span], base: &[String], depth: usize, lead: usize)
             t.push("lead".into());
         }
         col += s.text.chars().count();
-        insert_text(&s.text, &t);
+        insert_text(a, &s.text, &t);
     }
 }
 
@@ -1705,8 +1821,8 @@ unsafe fn emit_spans(spans: &[Span], base: &[String], depth: usize, lead: usize)
 /// spans and inline code (pinned mono family) have their own glyph widths,
 /// so wrapping the plain text would let those lines overflow. The parsed
 /// text is byte-identical to `spans_plain(spans)`, so Pango's line start
-/// indices map straight back onto the spans. Control chars (1 byte, which
-/// GMarkup may reject) are measured as spaces of the same byte length.
+/// indices map straight back onto the spans. Control chars (1 byte) and
+/// XML non-characters U+FFFE/U+FFFF (3 bytes) map to same-byte-length safe chars.
 fn measure_markup(spans: &[Span]) -> String {
     let mut m = String::new();
     for s in spans {
@@ -1728,6 +1844,7 @@ fn measure_markup(spans: &[Span]) -> String {
                 '&' => m.push_str("&amp;"),
                 '<' => m.push_str("&lt;"),
                 '>' => m.push_str("&gt;"),
+                '\u{fffe}' | '\u{ffff}' => m.push('\u{fffd}'),
                 c if (c as u32) < 0x20 || c == '\u{7f}' => m.push(' '),
                 c => m.push(c),
             }
@@ -1761,16 +1878,8 @@ fn cut_lines(spans: &[Span], starts: &[usize]) -> Option<Vec<Vec<Span>>> {
 }
 
 /// Pre-wrap a paragraph or heading into visual lines that fit `width_px`.
-/// Body text renders in the proportional UI font, so column counts are
-/// meaningless: Pango wraps it with the view's own context (family, font
-/// options) at the size the view will render at. The size is always set
-/// explicitly from the zoom: right after a zoom the context still carries the
-/// old CSS size until the next frame. Heading lines render bold at
-/// `font_scale`. On any failure the paragraph comes back as one unwrapped
-/// line (it then overflows under the horizontal scrollbar); never panics.
-unsafe fn wrap_spans_px(spans: &[Span], width_px: i32, font_scale: f64, bold: bool) -> Vec<Vec<Span>> {
+unsafe fn wrap_spans_px(a: &mut App, spans: &[Span], width_px: i32, font_scale: f64, bold: bool) -> Vec<Vec<Span>> {
     let unwrapped = || vec![spans.to_vec()];
-    let a = &mut *app();
     if a.view.is_null() || width_px <= 0 || spans.is_empty() {
         return unwrapped();
     }
@@ -1798,6 +1907,9 @@ unsafe fn wrap_spans_px(spans: &[Span], width_px: i32, font_scale: f64, bold: bo
     (l().pango_layout_set_font_description)(layout, desc);
     (l().pango_font_description_free)(desc);
 
+    // Clear previous text before setting markup so an unexpected markup error
+    // cannot leak stale line offsets from an earlier paragraph.
+    (l().pango_layout_set_text)(layout, c"".as_ptr(), 0);
     let markup = measure_markup(spans);
     (l().pango_layout_set_markup)(layout, markup.as_ptr() as *const c_char, markup.len() as c_int);
     (l().pango_layout_set_width)(layout, width_px.saturating_mul(1024)); // PANGO_SCALE
@@ -1826,13 +1938,10 @@ fn para_gutter(depth: usize, hanging: usize) -> usize {
 }
 
 /// Pixel width available to pre-wrapped text whose line starts `left` mono
-/// columns in (list indent, gutter, bullet) at this quote depth: the column
-/// budget minus the quote bars, `left`, and one column of slack against
-/// rounding, so prose never reaches the horizontal scrollbar. Never narrower
-/// than 8 columns: at absurd widths a little overflow beats one word a line.
-unsafe fn wrap_px(depth: usize, left: usize) -> i32 {
-    let cols = (*app()).budget.saturating_sub(1 + depth * 2 + left).max(8);
-    (cols as f64 * col_px()) as i32
+/// columns in (list indent, gutter, bullet) at this quote depth.
+fn wrap_px(a: &App, depth: usize, left: usize) -> i32 {
+    let cols = a.budget.saturating_sub(1 + depth * 2 + left).max(8);
+    (cols as f64 * col_px(a)) as i32
 }
 
 /// Split a list item's spans into its lead (the bullet and task box: the
@@ -1847,42 +1956,40 @@ fn split_lead(spans: &[Span], lead: usize) -> (Vec<Span>, Vec<Span>) {
     (spans[..i].to_vec(), spans[i..].to_vec())
 }
 
-/// Emit pre-wrapped lines. The first carries the quote bars and the lead
-/// (bullet); every continuation is its own buffer paragraph, so the tag's
-/// hanging indent never applies to it: it gets the bars plus `hanging`
-/// columns of mono padding instead, which puts its text under the first
-/// line's text. That newline, bars and padding exist only because of the
-/// wrap and are recorded as synthetic runs for view-state anchors.
-unsafe fn emit_wrapped(frags: &[Vec<Span>], lead: &[Span], first: &[String], cont: &[String], depth: usize, hanging: usize) {
+/// Emit pre-wrapped lines.
+unsafe fn emit_wrapped(
+    a: &mut App,
+    frags: &[Vec<Span>],
+    lead: &[Span],
+    first: &[String],
+    cont: &[String],
+    depth: usize,
+    hanging: usize,
+) {
     let n = frags.len();
     for (k, frag) in frags.iter().enumerate() {
         if k == 0 {
             let mut line = lead.to_vec();
             line.extend(frag.iter().cloned());
-            emit_spans(&line, first, depth, hanging);
+            emit_spans(a, &line, first, depth, hanging);
             continue;
         }
         if k == n - 1 && spans_plain(frag).trim().is_empty() {
             continue; // an empty trailing visual line
         }
-        let s = (*app()).emit_off;
-        insert_text("\n", cont);
+        let s = a.emit_off;
+        insert_text(a, "\n", cont);
         let pad = Span { text: " ".repeat(hanging), style: Style::empty(), role: Role::None, url: None };
-        emit_spans(&[pad], cont, depth, hanging);
-        let e = (*app()).emit_off;
-        (*app()).synth.push((s, e - s));
-        emit_spans(frag, cont, 0, 0);
+        emit_spans(a, &[pad], cont, depth, hanging);
+        let e = a.emit_off;
+        a.synth.push((s, e - s));
+        emit_spans(a, frag, cont, 0, 0);
     }
-    insert_text("\n", if n > 1 { cont } else { first });
+    insert_text(a, "\n", if n > 1 { cont } else { first });
 }
 
 /// Raster for a diagram code block, or null when the block stays text.
-/// `vector` decides which blocks are pictures and which SVG they get (both
-/// cached per document); the SVG is themed for the current style and
-/// decoded by gdk-pixbuf's SVG loader (librsvg), crisp at the current zoom.
-/// Missing SVG loader, unparsable SVG, a panic in either engine, a picture
-/// shape we cannot theme: all of them fall through to plain code.
-unsafe fn picture_for(lang: &str, lines: &[String]) -> Ptr {
+unsafe fn picture_for(a: &mut App, lang: &str, lines: &[String]) -> Ptr {
     if !(vector::is_mermaid(lang) || vector::art_lang(lang)) {
         return std::ptr::null_mut();
     }
@@ -1892,28 +1999,25 @@ unsafe fn picture_for(lang: &str, lines: &[String]) -> Ptr {
     }
     let src = lines.join("\n");
     let dark = (l().adw_style_manager_get_dark)((l().adw_style_manager_get_default)()) != 0;
-    // aasvg's raw SVG is theme-independent (its colors are pinned at raster
-    // time), so only mermaid - which bakes its palette - earns a theme bit
-    // in the engine key; a style flip re-runs exactly one engine.
     let key = (lang.to_string(), src.clone(), dark && vector::is_mermaid(lang));
-    let raw = match (*app()).svg_cache.get(&key) {
+    let raw = match a.svg_cache.get(&key) {
         Some(hit) => hit.clone(),
         None => {
             let built = vector::engine_svg(lang, &src, dark).or_else(|| {
                 // built-in mmdr is 0.3.x; an installed newer CLI gets a vote
                 if vector::is_mermaid(lang) { vector::mermaid_via_cli(&src, dark) } else { None }
             });
-            (*app()).svg_cache.insert(key.clone(), built.clone());
+            a.svg_cache.insert(key.clone(), built.clone());
             built
         }
     };
-    (*app()).used_svg.insert(key.clone());
+    a.used_svg.insert(key.clone());
     let Some(raw) = raw else { return std::ptr::null_mut() };
     let Some(svg) = vector::apply_theme(lang, &raw, dark) else { return std::ptr::null_mut() };
-    let zoom = (*app()).zoom;
+    let zoom = a.zoom;
     let rkey = (key.0.clone(), key.1.clone(), dark); // raster always carries the real bit
-    (*app()).used_raster.insert(rkey.clone());
-    if let Some((z, pb)) = (*app()).raster_cache.get(&rkey) {
+    a.used_raster.insert(rkey.clone());
+    if let Some((z, pb)) = a.raster_cache.get(&rkey) {
         if (z - zoom).abs() < 0.005 {
             return (l().g_object_ref)(*pb);
         }
@@ -1922,49 +2026,61 @@ unsafe fn picture_for(lang: &str, lines: &[String]) -> Ptr {
     if pb.is_null() {
         return std::ptr::null_mut();
     }
-    if let Some((_, old)) = (*app()).raster_cache.insert(rkey, (zoom, pb)) {
+    if let Some((_, old)) = a.raster_cache.insert(rkey, (zoom, pb)) {
         (l().g_object_unref)(old); // the entry owns one reference...
     }
     (l().g_object_ref)(pb) // ...the caller takes another
 }
 
-/// Decode an SVG with gdk-pixbuf's SVG loader. First pass at natural size
-/// to learn the geometry and check the pixel format; when zoom wants a
-/// different size, a second pass asks the loader for it up front so librsvg
-/// renders the vectors at that size instead of upscaling a 1x raster. The
-/// scale factor is uniform (a 6000x400 flowchart clamps both axes the same,
-/// whatever the zoom), so pictures never squash. Owned reference or null.
+/// Decode an SVG with gdk-pixbuf's SVG loader after running `safe_svg()`.
+/// Queries natural SVG dimensions via `Native::svg_size()` first so an SVG
+/// with huge intrinsic dimensions is clamped to <= 4096 px *before* allocating
+/// any pixel buffer (no unbounded pass-1 OOM).
 unsafe fn rasterize(svg: &str, zoom: f64) -> Ptr {
+    if crate::output::native::safe_svg(svg).is_err() {
+        return std::ptr::null_mut();
+    }
     let Some(pictures) = l().pictures.as_ref() else { return std::ptr::null_mut(); };
+    let check_rgba = |pb: Ptr| -> bool {
+        (pictures.gdk_pixbuf_get_n_channels)(pb) == 4
+            && (pictures.gdk_pixbuf_get_has_alpha)(pb) != 0
+            && (pictures.gdk_pixbuf_get_bits_per_sample)(pb) == 8
+            && (pictures.gdk_pixbuf_get_width)(pb) > 0
+            && (pictures.gdk_pixbuf_get_height)(pb) > 0
+    };
+    // Prefer metadata-only dimension query so huge SVGs never allocate an unbounded pixbuf.
+    if let Ok((nw, nh)) = crate::output::native::Native::load().and_then(|n| n.svg_size(svg)) {
+        let mx = nw.max(nh);
+        if mx.is_finite() && mx > 0.0 {
+            let scale = if mx * zoom > 4096.0 { (4096.0 / mx).max(0.02) } else { zoom };
+            let tw = ((nw * scale).round() as c_int).max(1);
+            let th = ((nh * scale).round() as c_int).max(1);
+            if let Some(pb) = load_svg(svg, tw, th) {
+                if check_rgba(pb) {
+                    return pb;
+                }
+                (l().g_object_unref)(pb);
+            }
+            return std::ptr::null_mut();
+        }
+    }
     let base = match load_svg(svg, 0, 0) {
         Some(pb) => pb,
         None => return std::ptr::null_mut(),
     };
-    // the texture below declares 8-bit RGBA; a loader handing us anything
-    // else is refused rather than misread.
-    let ok = (pictures.gdk_pixbuf_get_n_channels)(base) == 4
-        && (pictures.gdk_pixbuf_get_has_alpha)(base) != 0
-        && (pictures.gdk_pixbuf_get_bits_per_sample)(base) == 8;
-    if !ok {
+    if !check_rgba(base) {
         (l().g_object_unref)(base);
         return std::ptr::null_mut();
     }
     let (w, h) = ((pictures.gdk_pixbuf_get_width)(base), (pictures.gdk_pixbuf_get_height)(base));
-    if w <= 0 || h <= 0 {
-        (l().g_object_unref)(base);
-        return std::ptr::null_mut();
-    }
-    // one uniform factor, one ceiling on the larger axis: never a 64 MP
-    // allocation even at the maximum zoom
     let mx = w.max(h) as f64;
     let scale = if mx * zoom > 4096.0 { (4096.0 / mx).max(0.02) } else { zoom };
     if (scale - 1.0).abs() < 0.005 {
-        return base; // already the wanted size; its reference goes to the caller
+        return base;
     }
     let tw = ((w as f64 * scale).round() as c_int).max(1);
     let th = ((h as f64 * scale).round() as c_int).max(1);
     let crisp = load_svg(svg, tw, th).unwrap_or(std::ptr::null_mut());
-    // a loader that ignores the requested size falls back to resampling
     let out = if crisp.is_null() {
         (pictures.gdk_pixbuf_scale_simple)(base, tw, th, 2 /* GDK_INTERP_BILINEAR */)
     } else {
@@ -2009,10 +2125,7 @@ unsafe fn load_svg(svg: &str, w: c_int, h: c_int) -> Option<Ptr> {
     out
 }
 
-/// Wrap a GdkPixbuf's pixels in a GdkMemoryTexture (8-bit straight-alpha
-/// RGBA, which is what the SVG loader yields). The GBytes carries an extra
-/// reference to the pixbuf and drops it when the last user of the bytes is
-/// gone, so the pixels stay alive exactly as long as the texture reads them.
+/// Wrap a GdkPixbuf's pixels in a GdkMemoryTexture (8-bit straight-alpha RGBA).
 unsafe fn texture_of_pixbuf(pb: Ptr) -> Ptr {
     let Some(pictures) = l().pictures.as_ref() else { return std::ptr::null_mut(); };
     let (w, h) = ((pictures.gdk_pixbuf_get_width)(pb), (pictures.gdk_pixbuf_get_height)(pb));
@@ -2021,10 +2134,17 @@ unsafe fn texture_of_pixbuf(pb: Ptr) -> Ptr {
     if w <= 0 || h <= 0 || stride <= 0 || px.is_null() {
         return std::ptr::null_mut();
     }
+    // GdkPixbuf guarantees (h - 1) * rowstride + w * 4 bytes (not h * rowstride).
+    let Some(byte_len) = (h as usize - 1)
+        .checked_mul(stride as usize)
+        .and_then(|n| (w as usize).checked_mul(4).and_then(|row| n.checked_add(row)))
+    else {
+        return std::ptr::null_mut();
+    };
     (l().g_object_ref)(pb); // the reference owned by the byte block below
     let bytes = (l().g_bytes_new_with_free_func)(
         px,
-        stride as usize * h as usize,
+        byte_len,
         Some(l().g_object_unref),
         pb,
     );
@@ -2034,10 +2154,8 @@ unsafe fn texture_of_pixbuf(pb: Ptr) -> Ptr {
 }
 
 /// Emit a picture block: the quote bar (its line, its tags) plus the
-/// raster at a child anchor; true when the block became a picture. An
-/// anchor occupies one buffer char, which is what `emit_off` and the scroll
-/// anchors must count.
-unsafe fn emit_picture(pb: Ptr, depth: usize) -> bool {
+/// raster at a child anchor; true when the block became a picture.
+unsafe fn emit_picture(a: &mut App, pb: Ptr, depth: usize) -> bool {
     let Some(pictures) = l().pictures.as_ref() else {
         (l().g_object_unref)(pb);
         return false;
@@ -2047,126 +2165,104 @@ unsafe fn emit_picture(pb: Ptr, depth: usize) -> bool {
         (l().g_object_unref)(pb);
         return false; // keep the block as code after all
     }
-    let a = &mut *app();
     a.has_diagrams = true;
-    let t = vec![ensure_cb(depth)];
+    let t = vec![ensure_cb(a, depth)];
     if depth > 0 {
         let mut bt = t.clone();
         bt.push("lead".into());
         bt.push("role-bar".into());
-        insert_text(&bar_text(depth), &bt);
+        insert_text(a, &bar_text(depth), &bt);
     }
     let mut it = TextIter::default();
     (l().gtk_text_buffer_get_end_iter)(a.buffer, &mut it);
-    let anchor = (l().gtk_text_buffer_create_child_anchor)(a.buffer, &it);
-    // GtkPicture + GdkMemoryTexture, not the deprecated GtkImage pixbuf API
-    // (on 4.22 a pixbuf image silently stays empty), and with an explicit
-    // size request: GtkTextView measures a Picture child as 0x0 on its own
-    // (verified on 4.22), so the natural size must be stated
+    let anchor = (l().gtk_text_buffer_create_child_anchor)(a.buffer, &mut it);
     let img = (l().gtk_picture_new)();
     (l().gtk_picture_set_paintable)(img, tex);
     (l().g_object_unref)(tex);
     (l().gtk_widget_set_size_request)(img, (pictures.gdk_pixbuf_get_width)(pb), (pictures.gdk_pixbuf_get_height)(pb));
     (l().g_object_unref)(pb); // the texture holds what it needs in its bytes
     (l().gtk_text_view_add_child_at_anchor)(a.view, img, anchor);
-    // deliberately NOT unreferenced: gtk_text_buffer_create_child_anchor is
-    // transfer-none - the buffer owns the only reference and frees the
-    // anchor with the character (verified on 4.22: unref here finalizes
-    // under the live text and the next re-render g_errors; unref after the
-    // buffer dropped the character is a double free, G_IS_OBJECT criticals)
     a.emit_off += 1;
-    insert_text("\n", &t);
+    insert_text(a, "\n", &t);
     true
 }
 
-unsafe fn emit(lines: &[Line], depth: usize) {
+unsafe fn emit(a: &mut App, lines: &[Line], depth: usize) {
     for line in lines {
-        let a = &mut *app();
         a.block_starts.push(a.emit_off);
         match line {
             Line::Blank => {
                 if depth > 0 {
-                    insert_text(&bar_text(depth), &["lead".into(), "role-bar".into()]);
+                    insert_text(a, &bar_text(depth), &["lead".into(), "role-bar".into()]);
                 }
-                insert_text("\n", &[]);
+                insert_text(a, "\n", &[]);
             }
             Line::Rule => {
-                // a faint mono line across the text width, like the terminal.
-                // Inside a quote it gets no `rule` spacing: the bar shares the
-                // line, and the gap above and below would break the bar
                 let base: Vec<String> = if depth > 0 { vec![] } else { vec!["rule".into()] };
                 if depth > 0 {
-                    insert_text(&bar_text(depth), &["lead".into(), "role-bar".into()]);
+                    insert_text(a, &bar_text(depth), &["lead".into(), "role-bar".into()]);
                 }
-                let n = (*app()).budget.saturating_sub(1 + depth * 2).max(3);
+                let n = a.budget.saturating_sub(1 + depth * 2).max(3);
                 let mut t = base.clone();
                 t.extend(["lead".to_string(), "role-frame".to_string()]);
-                insert_text(&"─".repeat(n), &t);
-                insert_text("\n", &base);
+                insert_text(a, &"─".repeat(n), &t);
+                insert_text(a, "\n", &base);
             }
             Line::Heading { lvl, spans } => {
                 let lvl = (*lvl).clamp(1, 6);
                 let mut t = vec![format!("h{lvl}")];
                 let mut c = vec![format!("h{lvl}c")];
-                if let Some(p) = ensure_para_tag(depth, 0, 0) {
+                if let Some(p) = ensure_para_tag(a, depth, 0, 0) {
                     t.push(p.clone());
                     c.push(p);
                 }
-                // pre-wrapped: the view is WRAP_NONE, so each Pango line is
-                // its own buffer line; continuations skip the gap above
-                let frags = wrap_spans_px(spans, wrap_px(depth, 0), HEAD_SCALES[lvl], true);
-                emit_wrapped(&frags, &[], &t, &c, depth, 0);
+                let wpx = wrap_px(a, depth, 0);
+                let frags = wrap_spans_px(a, spans, wpx, HEAD_SCALES[lvl], true);
+                emit_wrapped(a, &frags, &[], &t, &c, depth, 0);
             }
             Line::Para { spans, indent, hanging } => {
                 let mut t = Vec::new();
-                if let Some(p) = ensure_para_tag(depth, *indent, *hanging) {
+                if let Some(p) = ensure_para_tag(a, depth, *indent, *hanging) {
                     t.push(p);
                 }
-                // only the body wraps; the bullet stays on the first line and
-                // the continuations are padded to the body's column
                 let (lead, body) = split_lead(spans, *hanging);
                 let left = indent + para_gutter(depth, *hanging) + hanging;
-                let frags = wrap_spans_px(&body, wrap_px(depth, left), 1.0, false);
-                emit_wrapped(&frags, &lead, &t, &t, depth, *hanging);
+                let wpx = wrap_px(a, depth, left);
+                let frags = wrap_spans_px(a, &body, wpx, 1.0, false);
+                emit_wrapped(a, &frags, &lead, &t, &t, depth, *hanging);
             }
             Line::Code { lang, lines } => {
-                let pb = picture_for(lang, lines);
-                if !pb.is_null() && emit_picture(pb, depth) {
+                let pb = picture_for(a, lang, lines);
+                if !pb.is_null() && emit_picture(a, pb, depth) {
                     continue;
                 }
-                let t = vec![ensure_cb(depth)];
+                let t = vec![ensure_cb(a, depth)];
                 for cl in lines {
                     if depth > 0 {
-                        // the block tag rides on the bar: paragraph shading
-                        // comes from the tags on a line's first char
                         let mut bt = t.clone();
                         bt.push("lead".into());
                         bt.push("role-bar".into());
-                        insert_text(&bar_text(depth), &bt);
+                        insert_text(a, &bar_text(depth), &bt);
                     }
-                    emit_code_line(cl, &t);
-                    insert_text("\n", &t);
+                    emit_code_line(a, cl, &t);
+                    insert_text(a, "\n", &t);
                 }
             }
             Line::Table(t) => {
-                // styled pieces: faint frame, bold header, and cell roles
-                // (code, links) survive; padding stays plain mono
+                let cpx = col_px(a);
                 for row in table_pieces(t) {
                     if depth > 0 {
-                        insert_text(&bar_text(depth), &["lead".into(), "role-bar".into()]);
+                        insert_text(a, &bar_text(depth), &["lead".into(), "role-bar".into()]);
                     }
                     for p in row {
                         match p {
                             TablePiece::Frame(f) => {
-                                insert_text(&f, &["mono".into(), "role-frame".into()])
+                                insert_text(a, &f, &["mono".into(), "role-frame".into()])
                             }
                             TablePiece::Cell { spans, pad_l, pad_r, header } => {
-                                insert_text(&" ".repeat(pad_l), &["mono".into()]);
-                                // fit the whole cell (not the padding or frame)
-                                // to its nominal width so the `│` that follows
-                                // lands back on the column grid
+                                insert_text(a, &" ".repeat(pad_l), &["mono".into()]);
                                 let plain = spans_plain(&spans);
-                                let fit = fit_run(&plain, spans_width(&spans) as f64 * col_px(), header);
+                                let fit = fit_run(a, &plain, spans_width(&spans) as f64 * cpx, header);
                                 for s in spans {
                                     let mut tags = vec!["mono".to_string()];
                                     if header {
@@ -2176,24 +2272,23 @@ unsafe fn emit(lines: &[Line], depth: usize) {
                                     if let Some(f) = &fit {
                                         tags.push(f.clone());
                                     }
-                                    insert_text(&s.text, &tags);
+                                    insert_text(a, &s.text, &tags);
                                 }
-                                insert_text(&" ".repeat(pad_r), &["mono".into()]);
+                                insert_text(a, &" ".repeat(pad_r), &["mono".into()]);
                             }
                         }
                     }
-                    insert_text("\n", &["mono".into()]);
+                    insert_text(a, "\n", &["mono".into()]);
                 }
             }
-            Line::Quote { inner } => emit(inner, depth + 1),
+            Line::Quote { inner } => emit(a, inner, depth + 1),
         }
     }
 }
 
 // -------------------------------------------------------------- document ---
 
-unsafe fn current_path() -> Option<String> {
-    let a = &*app();
+fn current_path(a: &App) -> Option<PathBuf> {
     a.files.get(a.idx).cloned()
 }
 
@@ -2233,15 +2328,8 @@ fn from_anchor(anchor: (usize, i32), blocks: &[i32], synth: &[(i32, i32)], end: 
 }
 
 /// Bring `mark` to the top of the view (`top`) or just into view (find),
-/// and keep at it on the next ticks until it holds. Right after the buffer is
-/// rebuilt GTK only has estimated heights for lines it has not laid out, so
-/// one scroll lands short (measured: paragraph 21 instead of 200 in a
-/// 300-paragraph document) and the vadjustment's range is still too small.
-/// The top case moves only the vertical adjustment, by the mark's distance
-/// from the top of the visible rect: GTK's scroll_to_mark with use_align
-/// would also align horizontally and hide the left margin of wide content.
-unsafe fn scroll_settled(mark: Ptr, top: bool) {
-    let a = &mut *app();
+/// and keep at it on the next ticks until it holds.
+unsafe fn scroll_settled(a: &mut App, mark: Ptr, top: bool) {
     if mark.is_null() || a.view.is_null() {
         return;
     }
@@ -2258,8 +2346,7 @@ unsafe fn scroll_settled(mark: Ptr, top: bool) {
 }
 
 /// One convergence step of scroll_settled; true once the mark holds.
-unsafe fn rescroll_step(mark: Ptr, top: bool) -> bool {
-    let a = &mut *app();
+unsafe fn rescroll_step(a: &mut App, mark: Ptr, top: bool) -> bool {
     let mut it = TextIter::default();
     (l().gtk_text_buffer_get_iter_at_mark)(a.buffer, &mut it, mark);
     let (mut loc, mut vis) = ([0 as c_int; 4], [0 as c_int; 4]); // GdkRectangle x, y, w, h
@@ -2291,31 +2378,28 @@ unsafe fn rescroll_step(mark: Ptr, top: bool) -> bool {
 }
 
 unsafe extern "C" fn on_rescroll(_data: Ptr) -> c_int {
-    if !document_open() { return 0; }
-    unsafe {
-        let a = &mut *app();
-        let Some((mark, top)) = a.rescroll else { return 0 };
-        let done = a.win.is_null() || a.rescroll_left == 0 || rescroll_step(mark, top);
-        let a = &mut *app();
-        if done {
-            a.rescroll = None;
-            a.pending_top = None;
-            return 0;
-        }
-        a.rescroll_left -= 1;
-        1
-    }
+    let mut keep = 0;
+    let _ = output_guard(|| {
+        if !document_open() { return; }
+        with_app_mut(|a| {
+            let Some((mark, top)) = a.rescroll else { return; };
+            let done = a.win.is_null() || a.rescroll_left == 0 || rescroll_step(a, mark, top);
+            if done {
+                a.rescroll = None;
+                a.pending_top = None;
+                return;
+            }
+            a.rescroll_left -= 1;
+            keep = 1;
+        });
+    });
+    keep
 }
 
 /// Parse `src` with a `cols`-column budget and render it into the buffer.
-/// With `keep` (resize, zoom, reload of the same document) the cursor and the
-/// top visible line come back as anchors, so they land on the same text
-/// however it re-wrapped, and an open find bar re-highlights its match.
-/// Without (another document) the view starts at the top.
-unsafe fn render_source(src: &str, cols: usize, keep: bool) {
+unsafe fn render_source(a: &mut App, src: &str, cols: usize, keep: bool) {
     let cfg = Cfg::new(false, cols, true);
     let parsed = parse(src, &cfg);
-    let a = &mut *app();
     let mut saved: Option<((usize, i32), (usize, i32))> = None; // (cursor, top line)
     if keep && !a.buffer.is_null() && !a.view.is_null() && !a.block_starts.is_empty() {
         let mut it = TextIter::default();
@@ -2329,8 +2413,6 @@ unsafe fn render_source(src: &str, cols: usize, keep: bool) {
             (l().gtk_text_view_get_line_at_y)(a.view, &mut it, rect[1], &mut line_top);
             top = (l().gtk_text_iter_get_offset)(&it);
         }
-        // a restore still converging: the view is not there yet, so its
-        // visible rect would save the wrong line; keep the anchor it aims at
         let top_anchor = match (a.rescroll, a.pending_top) {
             (Some((_, true)), Some(t)) => t,
             _ => to_anchor(top, &a.block_starts, &a.synth),
@@ -2351,10 +2433,7 @@ unsafe fn render_source(src: &str, cols: usize, keep: bool) {
             (l().g_object_unref)(pb);
         }
     }
-    emit(&parsed, 0);
-    // caches shrink to what this emit used: live reload re-renders with
-    // keep = true, so without this every saved revision of every diagram
-    // would sit in the caches (and hold its pixbuf) until the app closes
+    emit(a, &parsed, 0);
     let used = std::mem::take(&mut a.used_svg);
     a.svg_cache.retain(|k, _| used.contains(k));
     a.used_svg = used;
@@ -2371,7 +2450,6 @@ unsafe fn render_source(src: &str, cols: usize, keep: bool) {
     a.raster_cache = fresh;
     a.used_raster = used;
 
-    let a = &mut *app();
     let mut it = TextIter::default();
     (l().gtk_text_buffer_get_end_iter)(a.buffer, &mut it);
     let end = (l().gtk_text_iter_get_offset)(&it);
@@ -2397,119 +2475,133 @@ unsafe fn render_source(src: &str, cols: usize, keep: bool) {
     } else {
         (l().gtk_text_buffer_move_mark)(a.buffer, a.top_mark, &it);
     }
-    scroll_settled(a.top_mark, true);
+    scroll_settled(a, a.top_mark, true);
     if a.find_shown {
-        // same document: re-highlight and stay on the same match; another
-        // document: its matches, from the top
-        do_search(!keep, false, keep);
+        do_search(a, !keep, false, keep);
     }
 }
 
 /// Width of the text area in monospace columns: what one table line may use.
-unsafe fn view_cols() -> usize {
-    let a = &*app();
+unsafe fn view_cols(a: &App) -> usize {
     let mut w = (l().gtk_widget_get_width)(a.view);
     if w <= 1 {
-        // not allocated yet: fall back to the window's configured default width
         let (mut dw, mut dh) = (0 as c_int, 0 as c_int);
         (l().gtk_window_get_default_size)(a.win, &mut dw, &mut dh);
         w = dw;
     }
     // 56 = the two 28 px view margins, 16 = scrollbar allowance
-    (((w - 56 - 16) as f64 / col_px()).floor() as usize).clamp(24, 400)
+    (((w - 56 - 16) as f64 / col_px(a)).floor() as usize).clamp(24, 400)
 }
 
-/// Re-parse and re-emit the cached source for the current zoom and window
-/// width, without touching disk or the title. render_source preserves the
-/// cursor and the top visible line across the re-render.
-unsafe fn relayout_cached() {
-    let cols = view_cols();
-    let Some(src) = (*app()).src_cache.clone() else { return };
-    (*app()).budget = cols;
-    render_source(&src, cols, true);
+/// Re-parse and re-emit the cached source for the current zoom and window width.
+unsafe fn relayout_cached(a: &mut App) {
+    let cols = view_cols(a);
+    let Some(src) = a.src_cache.clone() else { return };
+    a.budget = cols;
+    render_source(a, &src, cols, true);
 }
 
 /// Read and render the current document; `keep` preserves the view state
 /// (a reload of the same file), otherwise it starts at the top.
-unsafe fn load_current(keep: bool) {
-    let src = match &(*app()).content {
-        Some(c) => c.clone(),
-        None => match current_path() {
+unsafe fn load_current(a: &mut App, keep: bool) {
+    // Capture mtime BEFORE reading so edits made during rendering are never missed.
+    let pre_mtime = if a.content.is_none() {
+        current_path(a).and_then(|p| std::fs::metadata(p).ok()?.modified().ok())
+    } else {
+        None
+    };
+    let (src, read_ok) = match &a.content {
+        Some(c) => (c.clone(), true),
+        None => match current_path(a) {
             Some(p) => match std::fs::read(&p) {
-                Ok(b) => String::from_utf8_lossy(&b).into_owned(),
-                Err(e) => format!("mdglass: cannot read {p}: {e}"),
+                Ok(b) => (String::from_utf8_lossy(&b).into_owned(), true),
+                Err(e) => (format!("mdglass: cannot read {}: {e}", p.display()), false),
             },
-            None => String::new(),
+            None => (String::new(), true),
         },
     };
-    let cols = view_cols();
-    (*app()).src_cache = Some(src.clone());
-    (*app()).budget = cols;
-    render_source(&src, cols, keep);
-
-    let shown = match &(*app()).content {
-        Some(_) => "(stdin)".to_string(),
-        None => current_path().unwrap_or_default(),
-    };
-    let (name, dir) = if shown == "(stdin)" {
-        ("(stdin)".to_string(), String::new())
-    } else {
-        let p = Path::new(&shown);
-        (
-            p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or(shown.clone()),
-            p.parent().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
-        )
-    };
-    set_s((*app()).wtitle, "title", &name);
-    set_s((*app()).wtitle, "subtitle", &dir);
-    let t = cstr(&format!("{name} - MD Glass"));
-    (l().gtk_window_set_title)((*app()).win, t.as_ptr());
-    if (*app()).status_shown {
-        (*app()).status_shown = false;
-        (l().gtk_scrolled_window_set_child)((*app()).scrolled, (*app()).view);
+    let cols = view_cols(a);
+    // Do not overwrite a valid cached document with an error message on failed reload
+    // (otherwise Print/Export PDF would export the error text instead of the snapshot).
+    if read_ok || !keep || a.src_cache.is_none() {
+        a.src_cache = Some(src.clone());
     }
-    (*app()).mtime = current_path().and_then(|p| std::fs::metadata(p).ok()?.modified().ok());
+    a.budget = cols;
+    render_source(a, &src, cols, keep);
+
+    let (name, dir) = if a.content.is_some() {
+        ("(stdin)".to_string(), String::new())
+    } else if let Some(p) = current_path(a) {
+        (
+            p.file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.display().to_string()),
+            p.parent()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        )
+    } else {
+        (String::new(), String::new())
+    };
+    set_s(a.wtitle, "title", &name);
+    set_s(a.wtitle, "subtitle", &dir);
+    let t = cstr(&format!("{name} - MD Glass"));
+    (l().gtk_window_set_title)(a.win, t.as_ptr());
+    if a.status_shown {
+        a.status_shown = false;
+        (l().gtk_scrolled_window_set_child)(a.scrolled, a.view);
+    }
+    if read_ok {
+        a.mtime = pre_mtime;
+    }
 }
 
 // ----------------------------------------------------------------- find ---
 
 const MAX_HITS: usize = 5000;
 
-unsafe fn clear_hits() {
-    let a = &*app();
+unsafe fn clear_hits(a: &App) {
     let (mut s, mut e) = (TextIter::default(), TextIter::default());
     (l().gtk_text_buffer_get_bounds)(a.buffer, &mut s, &mut e);
     let n = cstr("hit");
     (l().gtk_text_buffer_remove_tag_by_name)(a.buffer, n.as_ptr(), &s, &e);
 }
 
-/// Highlight every match and move to one: the first (`from_top`), the next
-/// or previous one from the cursor, or with `keep` the match the cursor is
-/// on (after a re-render the cursor comes back to the same match's end).
-unsafe fn do_search(from_top: bool, backward: bool, keep: bool) {
-    let a = &*app();
+/// Highlight up to `MAX_HITS` matches and move to the selected match.
+unsafe fn do_search(a: &mut App, from_top: bool, backward: bool, keep: bool) {
     let needle = CStr::from_ptr((l().gtk_editable_get_text)(a.entry)).to_string_lossy().into_owned();
-    clear_hits();
-    if needle.trim().is_empty() {
+    clear_hits(a);
+    let trimmed = needle.trim();
+    if trimmed.is_empty() {
         (l().gtk_label_set_text)(a.hits, c"".as_ptr());
         return;
     }
-    let needle_c = cstr(needle.trim());
+    let needle_c = cstr(trimmed);
+    if needle_c.as_bytes().is_empty() {
+        (l().gtk_label_set_text)(a.hits, c"".as_ptr());
+        return;
+    }
+    let hit_tag = cstr("hit");
     let mut hits: Vec<(TextIter, TextIter)> = Vec::new();
+    let mut capped = false;
     let mut it = TextIter::default();
     (l().gtk_text_buffer_get_start_iter)(a.buffer, &mut it);
     loop {
         let (mut s, mut e) = (TextIter::default(), TextIter::default());
         let found =
-            (l().gtk_text_iter_forward_search)(&it, needle_c.as_ptr(), SEARCH_FLAGS, &mut s, &mut e, std::ptr::null()); // no limit
+            (l().gtk_text_iter_forward_search)(&it, needle_c.as_ptr(), SEARCH_FLAGS, &mut s, &mut e, std::ptr::null());
         if found == 0 {
             break;
         }
-        let n = cstr("hit");
-        (l().gtk_text_buffer_apply_tag_by_name)(a.buffer, n.as_ptr(), &s, &e);
-        if hits.len() < MAX_HITS {
-            hits.push((s, e));
+        if (l().gtk_text_iter_compare)(&e, &it) <= 0 {
+            break; // defensive forward-progress guard against zero-width matches
         }
+        if hits.len() >= MAX_HITS {
+            capped = true;
+            break;
+        }
+        (l().gtk_text_buffer_apply_tag_by_name)(a.buffer, hit_tag.as_ptr(), &s, &e);
+        hits.push((s, e));
         it = e;
     }
     let label = if hits.is_empty() {
@@ -2532,72 +2624,76 @@ unsafe fn do_search(from_top: bool, backward: bool, keep: bool) {
         }
         let k = pick.unwrap_or(0);
         (l().gtk_text_buffer_place_cursor)(a.buffer, &hits[k].1);
-        // via the insert mark and scroll_settled: right after a re-render the
-        // new lines only have estimated heights
-        scroll_settled((l().gtk_text_buffer_get_insert)(a.buffer), false);
-        format!("{} of {}", k + 1, hits.len())
+        let mark = (l().gtk_text_buffer_get_insert)(a.buffer);
+        scroll_settled(a, mark, false);
+        if capped {
+            format!("{} of {}+", k + 1, hits.len())
+        } else {
+            format!("{} of {}", k + 1, hits.len())
+        }
     };
     let lc = cstr(&label);
     (l().gtk_label_set_text)(a.hits, lc.as_ptr());
 }
 
-unsafe fn show_findbar() {
-    let a = &mut *app();
+unsafe fn show_findbar(a: &mut App) {
     (l().gtk_widget_set_visible)(a.findbar, 1);
     a.find_shown = true;
     (l().gtk_widget_grab_focus)(a.entry);
 }
 
-unsafe fn hide_findbar() {
-    let a = &mut *app();
+unsafe fn hide_findbar(a: &mut App) {
     (l().gtk_widget_set_visible)(a.findbar, 0);
     a.find_shown = false;
-    clear_hits();
+    clear_hits(a);
     (l().gtk_widget_grab_focus)(a.view);
 }
 
 // --------------------------------------------------------------- zoom ---
 
-unsafe fn apply_css() {
-    measure_mono(); // margins below convert columns with the measured advance
-    let zoom = (*app()).zoom;
+unsafe fn apply_css(a: &mut App) {
+    measure_mono(a); // margins below convert columns with the measured advance
+    let zoom = a.zoom;
     let css = format!(
         ".mdglassview {{ font-size: {:.1}px; }}\n.mdglassfind {{ border-top: 1px solid alpha(currentColor, 0.12); }}\n",
         BASE_FONT_PX * zoom
     );
     let c = cstr(&css);
-    (l().gtk_css_provider_load_from_string)((*app()).css, c.as_ptr());
-    let tags: Vec<_> = (*app()).ptags.values().copied().collect();
+    (l().gtk_css_provider_load_from_string)(a.css, c.as_ptr());
+    let tags: Vec<_> = a.ptags.values().copied().collect();
     for (t, depth, indent, hanging, code) in tags {
-        set_margins(t, depth, indent, hanging, code);
+        set_margins(a, t, depth, indent, hanging, code);
     }
 }
 
 // --------------------------------------------------------------- actions ---
 
-unsafe fn select_file(delta: isize) {
-    let a = &mut *app();
+unsafe fn select_file(a: &mut App, delta: isize) {
     if a.files.len() < 2 {
         return;
     }
     let n = a.files.len() as isize;
     a.idx = (((a.idx as isize + delta) % n + n) % n) as usize;
-    load_current(false);
+    load_current(a, false);
 }
 
 unsafe extern "C" fn act_open(_action: Ptr, _param: Ptr, _data: Ptr) {
-    if !document_open() { return; }
-    let window = (*app()).win;
-    if (*app()).dialog.is_null() {
-        (*app()).dialog = (l().gtk_file_dialog_new)();
-    }
-    (l().gtk_file_dialog_open)(
-        (*app()).dialog,
-        window,
-        std::ptr::null_mut(),
-        Some(on_dialog_done),
-        std::ptr::null_mut(),
-    );
+    let _ = output_guard(|| {
+        if !document_open() { return; }
+        let (dialog, window) = with_app_mut(|a| {
+            if a.dialog.is_null() {
+                a.dialog = (l().gtk_file_dialog_new)();
+            }
+            (a.dialog, a.win)
+        });
+        (l().gtk_file_dialog_open)(
+            dialog,
+            window,
+            std::ptr::null_mut(),
+            Some(on_dialog_done),
+            std::ptr::null_mut(),
+        );
+    });
 }
 
 unsafe extern "C" fn on_dialog_done(source: Ptr, result: Ptr, _data: Ptr) {
@@ -2610,289 +2706,345 @@ unsafe extern "C" fn on_dialog_done(source: Ptr, result: Ptr, _data: Ptr) {
                 || (api.dismissed)(err, (api.dialog_domain)(), 2) != 0
                 || (api.dismissed)(err, (api.io_domain)(), 19) != 0);
             let message = output_error(err);
-            if !cancelled && document_open() { output_message((*app()).app, "Open failed", &message); }
+            if !cancelled && document_open() {
+                let application = with_app(|a| a.app);
+                output_message(application, "Open failed", &message);
+            }
         }
         if gfile.is_null() { return; }
-        // Copy while the GFile owns the path, then release it on every path.
+        // Preserve raw Unix path bytes (matching output_saved) so non-UTF-8
+        // filenames work for both loading and overwrite protection.
         let raw_path = (l().g_file_peek_path)(gfile);
-        let path = if raw_path.is_null() { None }
-            else { Some(CStr::from_ptr(raw_path).to_string_lossy().into_owned()) };
+        let path = if raw_path.is_null() {
+            None
+        } else {
+            use std::os::unix::ffi::OsStrExt;
+            Some(PathBuf::from(std::ffi::OsStr::from_bytes(CStr::from_ptr(raw_path).to_bytes())))
+        };
         (l().g_object_unref)(gfile);
         if !document_open() { return; }
         let Some(path) = path else {
-            output_message((*app()).app, "Open failed", "Choose a local Markdown file.");
+            let application = with_app(|a| a.app);
+            output_message(application, "Open failed", "Choose a local Markdown file.");
             return;
         };
-        let a = &mut *app();
-        if let Some(pos) = a.files.iter().position(|f| *f == path) { a.idx = pos; }
-        else { a.files.push(path); a.idx = a.files.len() - 1; }
-        a.content = None;
-        load_current(false);
-    }) {
-        if document_open() { output_message((*app()).app, "Open failed", "An unexpected error interrupted opening the document."); }
+        with_app_mut(|a| {
+            if let Some(pos) = a.files.iter().position(|f| *f == path) { a.idx = pos; }
+            else { a.files.push(path); a.idx = a.files.len() - 1; }
+            a.content = None;
+            load_current(a, false);
+        });
+    }) && document_open() {
+        let application = with_app(|a| a.app);
+        output_message(application, "Open failed", "An unexpected error interrupted opening the document.");
     }
 }
 
 unsafe extern "C" fn act_find(_: Ptr, _: Ptr, _: Ptr) {
-    if !document_open() { return; }
-    unsafe { show_findbar() }
+    let _ = output_guard(|| {
+        if !document_open() { return; }
+        with_app_mut(|a| show_findbar(a));
+    });
 }
 
 unsafe extern "C" fn act_reload(_: Ptr, _: Ptr, _: Ptr) {
-    if !document_open() { return; }
-    unsafe { load_current(true) }
+    let _ = output_guard(|| {
+        if !document_open() { return; }
+        with_app_mut(|a| load_current(a, true));
+    });
 }
 
 unsafe extern "C" fn act_zoom_in(_: Ptr, _: Ptr, _: Ptr) {
-    if !document_open() { return; }
-    unsafe {
-        (*app()).zoom = ((*app()).zoom * 1.15).min(3.0);
-        apply_css(); // re-measures mono_px
-        relayout_cached(); // prose re-wraps and tables re-fit; view state preserved
-    }
+    let _ = output_guard(|| {
+        if !document_open() { return; }
+        with_app_mut(|a| {
+            a.zoom = (a.zoom * 1.15).min(3.0);
+            apply_css(a);
+            relayout_cached(a);
+        });
+    });
 }
 
 unsafe extern "C" fn act_zoom_out(_: Ptr, _: Ptr, _: Ptr) {
-    if !document_open() { return; }
-    unsafe {
-        (*app()).zoom = ((*app()).zoom / 1.15).max(0.5);
-        apply_css(); // re-measures mono_px
-        relayout_cached(); // prose re-wraps and tables re-fit; view state preserved
-    }
+    let _ = output_guard(|| {
+        if !document_open() { return; }
+        with_app_mut(|a| {
+            a.zoom = (a.zoom / 1.15).max(0.5);
+            apply_css(a);
+            relayout_cached(a);
+        });
+    });
 }
 
 unsafe extern "C" fn act_zoom_reset(_: Ptr, _: Ptr, _: Ptr) {
-    if !document_open() { return; }
-    unsafe {
-        (*app()).zoom = 1.0;
-        apply_css(); // re-measures mono_px
-        relayout_cached(); // prose re-wraps and tables re-fit; view state preserved
-    }
+    let _ = output_guard(|| {
+        if !document_open() { return; }
+        with_app_mut(|a| {
+            a.zoom = 1.0;
+            apply_css(a);
+            relayout_cached(a);
+        });
+    });
 }
 
 unsafe extern "C" fn act_next(_: Ptr, _: Ptr, _: Ptr) {
-    if !document_open() { return; }
-    unsafe { select_file(1) }
+    let _ = output_guard(|| {
+        if !document_open() { return; }
+        with_app_mut(|a| select_file(a, 1));
+    });
 }
 
 unsafe extern "C" fn act_prev(_: Ptr, _: Ptr, _: Ptr) {
-    if !document_open() { return; }
-    unsafe { select_file(-1) }
+    let _ = output_guard(|| {
+        if !document_open() { return; }
+        with_app_mut(|a| select_file(a, -1));
+    });
 }
 
 unsafe extern "C" fn act_quit(_: Ptr, _: Ptr, _: Ptr) {
-    if !document_open() { return; }
-    unsafe { (l().gtk_window_close)((*app()).win) }
+    let _ = output_guard(|| {
+        if !document_open() { return; }
+        let win = with_app(|a| a.win);
+        (l().gtk_window_close)(win);
+    });
 }
 
 // GtkWindow's destroy signal can be delayed by output jobs retaining a
 // reference. Mark closure *before* the default close handler disposes widgets.
 unsafe extern "C" fn on_win_close(_: Ptr, _: Ptr) -> c_int {
-    (*app()).closed = true;
-    (*app()).win = std::ptr::null_mut();
+    let _ = output_guard(|| {
+        APP.with(|cell| {
+            if let Some(a) = cell.borrow_mut().as_mut() {
+                a.closed = true;
+                a.win = std::ptr::null_mut();
+            }
+        });
+    });
     0 // allow GTK's default close handler
 }
 
 unsafe extern "C" fn on_win_application(window: Ptr, _: Ptr, _: Ptr) {
-    if (l().gtk_window_get_application)(window).is_null() { on_win_close(window, std::ptr::null_mut()); }
+    let _ = output_guard(|| {
+        if (l().gtk_window_get_application)(window).is_null() {
+            on_win_close(window, std::ptr::null_mut());
+        }
+    });
 }
 
 unsafe extern "C" fn on_win_destroy(_: Ptr, _: Ptr) {
-    on_win_close(std::ptr::null_mut(), std::ptr::null_mut());
+    let _ = output_guard(|| {
+        on_win_close(std::ptr::null_mut(), std::ptr::null_mut());
+    });
 }
 
 // small-button handlers: (widget, user_data)
 
 unsafe extern "C" fn click_find_next(_: Ptr, _: Ptr) {
-    if !document_open() { return; }
-    unsafe { do_search(false, false, false) }
+    let _ = output_guard(|| {
+        if !document_open() { return; }
+        with_app_mut(|a| do_search(a, false, false, false));
+    });
 }
 
 unsafe extern "C" fn click_find_prev(_: Ptr, _: Ptr) {
-    if !document_open() { return; }
-    unsafe { do_search(false, true, false) }
+    let _ = output_guard(|| {
+        if !document_open() { return; }
+        with_app_mut(|a| do_search(a, false, true, false));
+    });
 }
 
 unsafe extern "C" fn click_find_close(_: Ptr, _: Ptr) {
-    if !document_open() { return; }
-    unsafe { hide_findbar() }
+    let _ = output_guard(|| {
+        if !document_open() { return; }
+        with_app_mut(|a| hide_findbar(a));
+    });
 }
 
 unsafe extern "C" fn entry_changed(_: Ptr, _: Ptr) {
-    if !document_open() { return; }
-    unsafe { do_search(true, false, false) }
+    let _ = output_guard(|| {
+        if !document_open() { return; }
+        with_app_mut(|a| do_search(a, true, false, false));
+    });
 }
 
 unsafe extern "C" fn entry_activate(_: Ptr, _: Ptr) {
-    if !document_open() { return; }
-    unsafe { do_search(false, false, false) }
+    let _ = output_guard(|| {
+        if !document_open() { return; }
+        with_app_mut(|a| do_search(a, false, false, false));
+    });
 }
 
 // key-pressed handler: (controller, keyval, keycode, state, user_data).
 // Returning FALSE lets the event continue to the entry's own handling.
 unsafe extern "C" fn key_press(_ctrl: Ptr, keyval: c_uint, _code: c_uint, _state: c_uint, _data: Ptr) -> c_int {
-    if !document_open() { return 0; }
-    if keyval == KEY_ESCAPE {
-        unsafe {
-            if (*app()).findbar_visible() {
-                hide_findbar();
-            }
+    let _ = output_guard(|| {
+        if !document_open() { return; }
+        if keyval == KEY_ESCAPE {
+            with_app_mut(|a| {
+                if a.findbar_visible() {
+                    hide_findbar(a);
+                }
+            });
         }
-    }
+    });
     0
 }
 
-// A resize is picked up by polling: GtkWidget's notify::width never fired
-// here (not even for the first allocation), and one width read per tick is
-// as cheap as the mtime poll. A new budget must hold for two ticks in a row
-// before the (full) re-render, so a drag-resize costs one render, not one
-// per tick.
 unsafe extern "C" fn on_relayout_tick(_data: Ptr) -> c_int {
-    if !document_open() { return 0; }
-    unsafe {
-        let a = &mut *app();
-        if a.status_shown || a.win.is_null() || a.src_cache.is_none() {
-            return 1;
-        }
-        let c = view_cols();
-        if c == a.budget {
-            a.seen_count = 0;
-            return 1;
-        }
-        if c == a.seen_cols {
-            a.seen_count += 1;
-        } else {
-            (a.seen_cols, a.seen_count) = (c, 1);
-        }
-        if a.seen_count >= 2 {
-            a.seen_count = 0;
-            relayout_cached();
-        }
-    }
-    1
+    let mut keep = 0;
+    let _ = output_guard(|| {
+        if !document_open() { return; }
+        keep = 1;
+        with_app_mut(|a| {
+            if a.status_shown || a.win.is_null() || a.src_cache.is_none() {
+                return;
+            }
+            let c = view_cols(a);
+            if c == a.budget {
+                a.seen_count = 0;
+                return;
+            }
+            if c == a.seen_cols {
+                a.seen_count += 1;
+            } else {
+                (a.seen_cols, a.seen_count) = (c, 1);
+            }
+            if a.seen_count >= 2 {
+                a.seen_count = 0;
+                relayout_cached(a);
+            }
+        });
+    });
+    keep
 }
-
-static mut FIRST_LOAD_TRIES: u32 = 0;
 
 // First document load, deferred until the view is allocated (~1.5 s at most,
 // then the default-size estimate is used).
 unsafe extern "C" fn on_first_load(_data: Ptr) -> c_int {
-    if !document_open() { return 0; }
-    unsafe {
-        let a = &*app();
-        if a.win.is_null() {
-            return 0;
-        }
-        FIRST_LOAD_TRIES += 1;
-        if (l().gtk_widget_get_width)(a.view) <= 1 && FIRST_LOAD_TRIES < 50 {
-            return 1;
-        }
-        load_current(false);
-    }
-    0
+    let mut keep = 0;
+    let _ = output_guard(|| {
+        if !document_open() { return; }
+        with_app_mut(|a| {
+            if a.win.is_null() || a.src_cache.is_some() {
+                // Already closed, or the user opened a document via Ctrl+O before first load.
+                return;
+            }
+            a.first_load_tries += 1;
+            if (l().gtk_widget_get_width)(a.view) <= 1 && a.first_load_tries < 50 {
+                keep = 1;
+                return;
+            }
+            load_current(a, false);
+        });
+    });
+    keep
 }
 
 unsafe extern "C" fn on_tick(_data: Ptr) -> c_int {
-    if !document_open() { return 0; }
-    unsafe {
-        let a = &*app();
-        if !a.win.is_null() && a.content.is_none() {
-            if let Some(p) = current_path() {
-                if let Ok(t) = std::fs::metadata(&p).map(|m| m.modified()) {
-                    if let Ok(t) = t {
-                        if a.mtime.is_some() && a.mtime != Some(t) {
-                            load_current(true);
+    let mut keep = 0;
+    let _ = output_guard(|| {
+        if !document_open() { return; }
+        keep = 1;
+        with_app_mut(|a| {
+            if !a.win.is_null() && a.content.is_none() {
+                if let Some(p) = current_path(a) {
+                    if let Ok(Ok(t)) = std::fs::metadata(&p).map(|m| m.modified()) {
+                        if a.mtime != Some(t) {
+                            load_current(a, true);
                         }
                     }
                 }
             }
-        }
-    }
-    1
+        });
+    });
+    keep
 }
 
 unsafe extern "C" fn on_activate(_app: Ptr, _data: Ptr) {
-    let a = &mut *app();
-    if a.closed || !a.win.is_null() {
-        return; // secondary activations are ignored (NON_UNIQUE apps have none anyway)
-    }
-    a.win = (l().adw_application_window_new)(a.app);
-    (l().gtk_window_set_default_size)(a.win, 1100, 780);
-    connect(a.win, "destroy", cbptr::<unsafe extern "C" fn(Ptr, Ptr)>(on_win_destroy));
-    connect(a.win, "close-request", cbptr::<unsafe extern "C" fn(Ptr, Ptr) -> c_int>(on_win_close));
-    connect(a.win, "notify::application", cbptr::<unsafe extern "C" fn(Ptr, Ptr, Ptr)>(on_win_application));
+    let _ = output_guard(|| {
+        let win = with_app_mut(|a| {
+            if a.closed || !a.win.is_null() {
+                return std::ptr::null_mut();
+            }
+            a.win = (l().adw_application_window_new)(a.app);
+            (l().gtk_window_set_default_size)(a.win, 1100, 780);
+            connect(a.win, "destroy", cbptr::<unsafe extern "C" fn(Ptr, Ptr)>(on_win_destroy));
+            connect(a.win, "close-request", cbptr::<unsafe extern "C" fn(Ptr, Ptr) -> c_int>(on_win_close));
+            connect(a.win, "notify::application", cbptr::<unsafe extern "C" fn(Ptr, Ptr, Ptr)>(on_win_application));
 
-    let toolbar = (l().adw_toolbar_view_new)();
-    let header = (l().adw_header_bar_new)();
-    a.wtitle = (l().adw_window_title_new)(c"MD Glass".as_ptr(), c"".as_ptr());
-    (l().adw_header_bar_set_title_widget)(header, a.wtitle);
-    let menu_btn = (l().gtk_menu_button_new)();
-    set_s(menu_btn, "icon-name", "open-menu-symbolic");
-    set_b(menu_btn, "primary", true);
-    build_menu(menu_btn);
-    (l().adw_header_bar_pack_end)(header, menu_btn);
-    (l().adw_toolbar_view_add_top_bar)(toolbar, header);
+            let toolbar = (l().adw_toolbar_view_new)();
+            let header = (l().adw_header_bar_new)();
+            a.wtitle = (l().adw_window_title_new)(c"MD Glass".as_ptr(), c"".as_ptr());
+            (l().adw_header_bar_set_title_widget)(header, a.wtitle);
+            let menu_btn = (l().gtk_menu_button_new)();
+            set_s(menu_btn, "icon-name", "open-menu-symbolic");
+            set_b(menu_btn, "primary", true);
+            build_menu(menu_btn);
+            (l().adw_header_bar_pack_end)(header, menu_btn);
+            (l().adw_toolbar_view_add_top_bar)(toolbar, header);
 
-    let vbox = (l().gtk_box_new)(ORIENT_VERTICAL, 0);
-    a.scrolled = (l().gtk_scrolled_window_new)();
-    (l().gtk_widget_set_hexpand)(a.scrolled, 1);
-    (l().gtk_widget_set_vexpand)(a.scrolled, 1);
-    // wide code/tables keep their shape and scroll horizontally; prose is
-    // pre-wrapped in Rust (wrap_spans_px) so it never reaches the scrollbar
-    (l().gtk_scrolled_window_set_policy)(a.scrolled, POLICY_AUTOMATIC, POLICY_AUTOMATIC);
-    a.view = (l().gtk_text_view_new)();
-    (l().g_object_ref_sink)(a.view); // survives being swapped out for the status page
-    (l().gtk_text_view_set_wrap_mode)(a.view, WRAP_NONE);
-    (l().gtk_text_view_set_editable)(a.view, 0);
-    (l().gtk_text_view_set_cursor_visible)(a.view, 1);
-    (l().gtk_text_view_set_left_margin)(a.view, 28);
-    (l().gtk_text_view_set_right_margin)(a.view, 28);
-    (l().gtk_text_view_set_top_margin)(a.view, 12);
-    (l().gtk_text_view_set_bottom_margin)(a.view, 36);
-    (l().gtk_widget_add_css_class)(a.view, c"mdglassview".as_ptr());
-    a.buffer = (l().gtk_text_view_get_buffer)(a.view);
-    make_tags();
-    // live light/dark switch: apply_theme_colors updates the tags in place
-    connect(
-        (l().adw_style_manager_get_default)(),
-        "notify::dark",
-        cbptr::<unsafe extern "C" fn(Ptr, Ptr, Ptr)>(on_dark_changed),
-    );
-    (l().gtk_scrolled_window_set_child)(a.scrolled, a.view);
+            let vbox = (l().gtk_box_new)(ORIENT_VERTICAL, 0);
+            a.scrolled = (l().gtk_scrolled_window_new)();
+            (l().gtk_widget_set_hexpand)(a.scrolled, 1);
+            (l().gtk_widget_set_vexpand)(a.scrolled, 1);
+            (l().gtk_scrolled_window_set_policy)(a.scrolled, POLICY_AUTOMATIC, POLICY_AUTOMATIC);
+            a.view = (l().gtk_text_view_new)();
+            (l().g_object_ref_sink)(a.view); // survives being swapped out for the status page
+            (l().gtk_text_view_set_wrap_mode)(a.view, WRAP_NONE);
+            (l().gtk_text_view_set_editable)(a.view, 0);
+            (l().gtk_text_view_set_cursor_visible)(a.view, 1);
+            (l().gtk_text_view_set_left_margin)(a.view, 28);
+            (l().gtk_text_view_set_right_margin)(a.view, 28);
+            (l().gtk_text_view_set_top_margin)(a.view, 12);
+            (l().gtk_text_view_set_bottom_margin)(a.view, 36);
+            (l().gtk_widget_add_css_class)(a.view, c"mdglassview".as_ptr());
+            a.buffer = (l().gtk_text_view_get_buffer)(a.view);
+            make_tags(a);
+            connect(
+                (l().adw_style_manager_get_default)(),
+                "notify::dark",
+                cbptr::<unsafe extern "C" fn(Ptr, Ptr, Ptr)>(on_dark_changed),
+            );
+            (l().gtk_scrolled_window_set_child)(a.scrolled, a.view);
 
-    a.status = build_status_page();
-    (l().g_object_ref_sink)(a.status);
-    a.status_shown = true;
+            a.status = build_status_page();
+            (l().g_object_ref_sink)(a.status);
+            a.status_shown = true;
 
-    a.findbar = build_findbar();
-    (l().gtk_box_append)(vbox, a.scrolled);
-    (l().gtk_box_append)(vbox, a.findbar);
-    (l().adw_toolbar_view_set_content)(toolbar, vbox);
-    (l().adw_application_window_set_content)(a.win, toolbar);
+            a.findbar = build_findbar(a);
+            (l().gtk_box_append)(vbox, a.scrolled);
+            (l().gtk_box_append)(vbox, a.findbar);
+            (l().adw_toolbar_view_set_content)(toolbar, vbox);
+            (l().adw_application_window_set_content)(a.win, toolbar);
 
-    a.css = (l().gtk_css_provider_new)();
-    let display = (l().gtk_widget_get_display)(a.view);
-    (l().gtk_style_context_add_provider_for_display)(display, a.css, PROVIDER_PRIORITY);
-    apply_css();
+            a.css = (l().gtk_css_provider_new)();
+            let display = (l().gtk_widget_get_display)(a.view);
+            (l().gtk_style_context_add_provider_for_display)(display, a.css, PROVIDER_PRIORITY);
+            apply_css(a);
 
-    add_actions();
-    add_accels();
+            add_actions(a);
+            add_accels(a);
 
-    if a.files.is_empty() && a.content.is_none() {
-        (l().gtk_scrolled_window_set_child)(a.scrolled, a.status);
-        a.status_shown = true;
-    } else {
-        a.status_shown = false;
-        // render once the view has its real width: rendering now, at the
-        // default size, would mean a second full render a tick later
-        (l().g_timeout_add)(30, Some(on_first_load), std::ptr::null_mut());
-    }
-    (l().gtk_window_present)(a.win);
-    (l().g_timeout_add_seconds)(2, Some(on_tick), std::ptr::null_mut());
-    (l().g_timeout_add)(200, Some(on_relayout_tick), std::ptr::null_mut());
-    if std::env::var_os("MDGLASS_GUI_SCRIPT").is_some() {
-        (l().g_timeout_add)(700, Some(on_script_step), std::ptr::null_mut());
-    }
+            if a.files.is_empty() && a.content.is_none() {
+                (l().gtk_scrolled_window_set_child)(a.scrolled, a.status);
+                a.status_shown = true;
+            } else {
+                a.status_shown = false;
+                (l().g_timeout_add)(30, Some(on_first_load), std::ptr::null_mut());
+            }
+            a.win
+        });
+        if win.is_null() {
+            return;
+        }
+        (l().gtk_window_present)(win);
+        (l().g_timeout_add_seconds)(2, Some(on_tick), std::ptr::null_mut());
+        (l().g_timeout_add)(200, Some(on_relayout_tick), std::ptr::null_mut());
+        #[cfg(any(debug_assertions, feature = "gui-test-hooks"))]
+        if std::env::var_os("MDGLASS_GUI_SCRIPT").is_some() {
+            (l().g_timeout_add)(700, Some(on_script_step), std::ptr::null_mut());
+        }
+    });
 }
 
 // ------------------------------------------------------------- widgets ---
@@ -2912,7 +3064,7 @@ unsafe fn build_status_page() -> Ptr {
     page
 }
 
-unsafe fn build_findbar() -> Ptr {
+unsafe fn build_findbar(a: &mut App) -> Ptr {
     let bar = (l().gtk_box_new)(0 /* horizontal */, 6);
     (l().gtk_widget_add_css_class)(bar, c"mdglassfind".as_ptr());
     (l().gtk_widget_set_margin_start)(bar, 20);
@@ -2921,17 +3073,17 @@ unsafe fn build_findbar() -> Ptr {
     (l().gtk_widget_set_margin_bottom)(bar, 8);
     (l().gtk_widget_set_visible)(bar, 0);
 
-    build_findbar_entry(&bar);
+    build_findbar_entry(a, &bar);
 
     let label = (l().gtk_label_new)(c" ".as_ptr());
     (l().gtk_widget_set_margin_end)(label, 8);
-    set_hits_label(label);
+    a.hits = label;
     (l().gtk_box_append)(bar, label);
     build_findbar_close(&bar);
     bar
 }
 
-unsafe fn build_findbar_entry(bar: &Ptr) {
+unsafe fn build_findbar_entry(a: &mut App, bar: &Ptr) {
     let entry = (l().gtk_entry_new)();
     (l().gtk_widget_set_size_request)(entry, 320, -1);
     (l().gtk_widget_set_hexpand)(entry, 1);
@@ -2942,8 +3094,8 @@ unsafe fn build_findbar_entry(bar: &Ptr) {
     (l().gtk_event_controller_set_propagation_phase)(ctrl, PHASE_CAPTURED);
     (l().gtk_widget_add_controller)(entry, ctrl);
     connect(ctrl, "key-pressed", cbptr::<unsafe extern "C" fn(Ptr, c_uint, c_uint, c_uint, Ptr) -> c_int>(key_press));
-    (*app()).entry = entry;
-    (*app()).findbar = *bar;
+    a.entry = entry;
+    a.findbar = *bar;
     (l().gtk_box_append)(*bar, entry);
 
     let prev = (l().gtk_button_new_from_icon_name)(c"go-up-symbolic".as_ptr());
@@ -2960,10 +3112,6 @@ unsafe fn build_findbar_close(bar: &Ptr) {
     (l().gtk_widget_set_tooltip_text)(close, c"Close find bar (Esc)".as_ptr());
     connect(close, "clicked", cbptr::<unsafe extern "C" fn(Ptr, Ptr)>(click_find_close));
     (l().gtk_box_append)(*bar, close);
-}
-
-unsafe fn set_hits_label(label: Ptr) {
-    (*app()).hits = label;
 }
 
 unsafe fn build_menu(btn: Ptr) {
@@ -2987,12 +3135,14 @@ unsafe fn build_menu(btn: Ptr) {
     sec_add(section, "win.zoom-reset", "_Reset Zoom");
     let s = cstr("View");
     (l().g_menu_append_submenu)(menu, s.as_ptr(), section);
+    (l().g_object_unref)(section);
     add("win.next-file", "Next _File");
     add("win.prev-file", "_Previous File");
     let section2 = (l().g_menu_new)();
     sec_add(section2, "win.quit", "_Close Window");
     let s2 = cstr("Window");
     (l().g_menu_append_submenu)(menu, s2.as_ptr(), section2);
+    (l().g_object_unref)(section2);
     set_o(btn, "menu-model", menu);
     (l().g_object_unref)(menu);
 }
@@ -3002,13 +3152,14 @@ unsafe fn set_o(o: Ptr, prop: &str, v: Ptr) {
     (l().g_object_set)(o, p.as_ptr(), v, std::ptr::null::<c_char>());
 }
 
-unsafe fn add_actions() {
-    let win = (*app()).win;
+unsafe fn add_actions(a: &App) {
+    let win = a.win;
     let add = | name: &str, cb: Ptr | {
         let n = cstr(name);
         let act = (l().g_simple_action_new)(n.as_ptr(), std::ptr::null_mut());
         connect(act, "activate", cb);
         (l().g_action_map_add_action)(win, act);
+        (l().g_object_unref)(act);
     };
     add("open", cbptr::<unsafe extern "C" fn(Ptr, Ptr, Ptr)>(act_open));
     add("print", cbptr::<unsafe extern "C" fn(Ptr, Ptr, Ptr)>(act_print));
@@ -3023,8 +3174,8 @@ unsafe fn add_actions() {
     add("quit", cbptr::<unsafe extern "C" fn(Ptr, Ptr, Ptr)>(act_quit));
 }
 
-unsafe fn add_accels() {
-    let app = (*app()).app;
+unsafe fn add_accels(a: &App) {
+    let app = a.app;
     let accel = | action: &str, keys: &[&str] | {
         let a = cstr(action);
         let ks: Vec<CString> = keys.iter().map(|k| cstr(k)).collect();
@@ -3041,33 +3192,31 @@ unsafe fn add_accels() {
     accel("win.zoom-reset", &["<Control>0"]);
     accel("win.next-file", &["<Alt>Right"]);
     accel("win.prev-file", &["<Alt>Left"]);
-    accel("win.quit", &["<Control>w"]);
+    accel("win.quit", &["<Control>w", "<Control>q"]);
 }
 
 
 // ----------------------------------------------------------- test hook ---
 // MDGLASS_GUI_SCRIPT="action:find;find:text;esc;shot:/tmp/a.png;quit" drives the
 // real window for end-to-end tests (e.g. under GDK_BACKEND=broadway), one
-// step every 700 ms. Not part of the user interface.
-// pdf:PATH uses shared export; print-pdf:PATH exercises GTK begin/draw-page
-// with ACTION_EXPORT. output-response:cancel/accept drives the settings form.
-// pdf-async:PATH uses the real worker/progress path; pdf-cancel:PATH starts
-// that same path with cancellation already set for deterministic testing.
-// close closes only the document, retaining script polling for output-lifetime
-// checks; quit stops polling too. Closed-document widget commands are ignored.
+// step every 700 ms. Compiled only in debug builds or with `--features gui-test-hooks`.
 
-static mut SCRIPT_POS: usize = 0;
-static mut SHOT_RETRIES: u32 = 0;
+#[cfg(any(debug_assertions, feature = "gui-test-hooks"))]
+thread_local! {
+    static SCRIPT_POS: Cell<usize> = const { Cell::new(0) };
+    static SHOT_RETRIES: Cell<u32> = const { Cell::new(0) };
+}
 
+#[cfg(any(debug_assertions, feature = "gui-test-hooks"))]
 unsafe fn snapshot_png(path: &str) -> bool {
     if !document_open() { return false; }
-    let a = &*app();
-    let (w, h) = ((l().gtk_widget_get_width)(a.win), (l().gtk_widget_get_height)(a.win));
-    let paintable = (l().gtk_widget_paintable_new)(a.win);
+    let win = with_app(|a| a.win);
+    let (w, h) = ((l().gtk_widget_get_width)(win), (l().gtk_widget_get_height)(win));
+    let paintable = (l().gtk_widget_paintable_new)(win);
     let snap = (l().gtk_snapshot_new)();
     (l().gdk_paintable_snapshot)(paintable, snap, w as f64, h as f64);
     let node = (l().gtk_snapshot_free_to_node)(snap);
-    let renderer = (l().gtk_native_get_renderer)(a.win);
+    let renderer = (l().gtk_native_get_renderer)(win);
     let tex = if node.is_null() || renderer.is_null() {
         std::ptr::null_mut()
     } else {
@@ -3079,136 +3228,157 @@ unsafe fn snapshot_png(path: &str) -> bool {
         "mdglass-script: shot {path} {w}x{h} node={} renderer={} texture={} {}",
         !node.is_null(), !renderer.is_null(), !tex.is_null(), if ok { "ok" } else { "FAILED" }
     );
+    if !tex.is_null() {
+        (l().g_object_unref)(tex);
+    }
+    if !node.is_null() {
+        (l().gsk_render_node_unref)(node);
+    }
     (l().g_object_unref)(paintable);
     ok
 }
 
+#[cfg(any(debug_assertions, feature = "gui-test-hooks"))]
 unsafe extern "C" fn on_script_step(_data: Ptr) -> c_int {
-    let script = std::env::var("MDGLASS_GUI_SCRIPT").unwrap_or_default();
-    let steps: Vec<&str> = script.split(';').filter(|s| !s.is_empty()).collect();
-    let pos = SCRIPT_POS;
-    SCRIPT_POS += 1;
-    let Some(step) = steps.get(pos) else { return 0 };
-    let (kind, arg) = step.split_once(':').unwrap_or((step, ""));
-    eprintln!("mdglass-script: {step}");
-    if !document_open() && !matches!(kind, "output-response" | "gset" | "quit") {
-        eprintln!("mdglass-script: ignored {kind}: document window closed");
-        return 1;
-    }
-    let (win, entry, hits) = { let a = &*app(); (a.win, a.entry, a.hits) };
-    match kind {
-        "action" => {
-            let n = cstr(arg);
-            (l().g_action_group_activate_action)(win, n.as_ptr(), std::ptr::null_mut());
+    let mut keep = 1;
+    let _ = output_guard(|| {
+        let script = std::env::var("MDGLASS_GUI_SCRIPT").unwrap_or_default();
+        let steps: Vec<&str> = script.split(';').filter(|s| !s.is_empty()).collect();
+        let pos = SCRIPT_POS.with(|c| {
+            let v = c.get();
+            c.set(v + 1);
+            v
+        });
+        let Some(step) = steps.get(pos) else { keep = 0; return; };
+        let (kind, arg) = step.split_once(':').unwrap_or((step, ""));
+        eprintln!("mdglass-script: {step}");
+        if !document_open() && !matches!(kind, "output-response" | "gset" | "quit") {
+            eprintln!("mdglass-script: ignored {kind}: document window closed");
+            return;
         }
-        "find" => {
-            let t = cstr(arg);
-            (l().gtk_editable_set_text)(entry, t.as_ptr());
-            let lbl = CStr::from_ptr((l().gtk_label_get_text)(hits)).to_string_lossy().into_owned();
-            eprintln!("mdglass-script: hits label = {lbl:?}");
-        }
-        "next" => click_find_next(std::ptr::null_mut(), std::ptr::null_mut()),
-        "gset" => {
-            // Flip org.gnome.desktop.interface color-scheme; the smoke suite
-            // points GSETTINGS_BACKEND at a keyfile in its own workdir, so
-            // this steers Adwaita (and through it the diagram palettes)
-            // without ever touching the user's settings. Schema-checked:
-            // g_settings_new on a missing schema would abort the app.
-            let src = (l().g_settings_schema_source_get_default)();
-            let sch = (l().g_settings_schema_source_lookup)(src, c"org.gnome.desktop.interface".as_ptr(), 1);
-            if !sch.is_null() {
-                let st = (l().g_settings_new_full)(sch, std::ptr::null_mut(), std::ptr::null_mut());
-                (l().g_settings_schema_unref)(sch);
-                if !st.is_null() {
-                    let v = cstr(arg);
-                    (l().g_settings_set_string)(st, c"color-scheme".as_ptr(), v.as_ptr());
-                    (l().g_object_unref)(st);
+        let (application, win, entry, hits) = with_app(|a| (a.app, a.win, a.entry, a.hits));
+        match kind {
+            "action" => {
+                let n = cstr(arg);
+                (l().g_action_group_activate_action)(win, n.as_ptr(), std::ptr::null_mut());
+            }
+            "find" => {
+                let t = cstr(arg);
+                (l().gtk_editable_set_text)(entry, t.as_ptr());
+                let lbl = CStr::from_ptr((l().gtk_label_get_text)(hits)).to_string_lossy().into_owned();
+                eprintln!("mdglass-script: hits label = {lbl:?}");
+            }
+            "next" => click_find_next(std::ptr::null_mut(), std::ptr::null_mut()),
+            "gset" => {
+                let src = (l().g_settings_schema_source_get_default)();
+                if !src.is_null() {
+                    let sch = (l().g_settings_schema_source_lookup)(src, c"org.gnome.desktop.interface".as_ptr(), 1);
+                    if !sch.is_null() {
+                        let st = (l().g_settings_new_full)(sch, std::ptr::null_mut(), std::ptr::null_mut());
+                        (l().g_settings_schema_unref)(sch);
+                        if !st.is_null() {
+                            let v = cstr(arg);
+                            (l().g_settings_set_string)(st, c"color-scheme".as_ptr(), v.as_ptr());
+                            (l().g_object_unref)(st);
+                        }
+                    }
                 }
             }
-        }
-        "esc" => {
-            key_press(std::ptr::null_mut(), KEY_ESCAPE, 0, 0, std::ptr::null_mut());
-        }
-        "pdf" | "print-pdf" => {
-            let application = (*app()).app;
-            if !output_guard(|| {
-                let outcome = snapshot_output().and_then(|request| {
-                    let path = Path::new(arg);
-                    refuse_input_overwrite(&request, path)?;
-                    if kind == "print-pdf" { run_native_print(request, Some(path)) }
-                    else {
-                        crate::output::export_pdf(&request.source, path, &request.settings).map(|warnings| {
-                            for warning in warnings { eprintln!("mdglass-script: PDF warning: {warning}"); }
-                        })
+            "esc" => {
+                key_press(std::ptr::null_mut(), KEY_ESCAPE, 0, 0, std::ptr::null_mut());
+            }
+            "pdf" | "print-pdf" => {
+                if !output_guard(|| {
+                    let outcome = snapshot_output().and_then(|request| {
+                        let path = Path::new(arg);
+                        refuse_input_overwrite(&request, path)?;
+                        if kind == "print-pdf" { run_native_print(request, Some(path)) }
+                        else {
+                            crate::output::export_pdf(&request.source, path, &request.settings).map(|warnings| {
+                                for warning in warnings { eprintln!("mdglass-script: PDF warning: {warning}"); }
+                            })
+                        }
+                    });
+                    match outcome {
+                        Ok(()) => eprintln!("mdglass-script: {kind} {arg} ok"),
+                        Err(e) => {
+                            eprintln!("mdglass-script: {kind} FAILED: {e}");
+                            output_message(application, "Output failed", &e);
+                        }
                     }
+                }) { output_message(application, "Output failed", "Unexpected scripted output failure."); }
+            }
+            "pdf-async" | "pdf-cancel" | "pdf-ui" => {
+                if !output_guard(|| {
+                    let outcome = snapshot_output().and_then(|mut request| {
+                        start_pdf_worker(&mut request, Path::new(arg).to_path_buf(), kind == "pdf-cancel", kind != "pdf-ui")
+                    });
+                    match outcome {
+                        Ok(()) => eprintln!("mdglass-script: {kind} started {arg}"),
+                        Err(e) => {
+                            eprintln!("mdglass-script: {kind} FAILED: {e}");
+                            output_message(application, "PDF export failed", &e);
+                        }
+                    }
+                }) { output_message(application, "PDF export failed", "Could not start scripted PDF export."); }
+            }
+            "output-windows" | "output-dismiss" => {
+                #[repr(C)]
+                struct List { data: Ptr, next: *mut List, prev: *mut List }
+                let _ = output_guard(|| {
+                    let gtk = dlopen(c"libgtk-4.so.1".as_ptr(), RTLD_LAZY | RTLD_GLOBAL);
+                    let gobject = dlopen(c"libgobject-2.0.so.0".as_ptr(), RTLD_LAZY | RTLD_GLOBAL);
+                    if gtk.is_null() || gobject.is_null() { return; }
+                    let Ok(windows): Result<unsafe extern "C" fn(Ptr) -> *mut List, _> = tf(gtk, "gtk_application_get_windows") else { return; };
+                    let Ok(dialog_type): Result<unsafe extern "C" fn() -> usize, _> = tf(gtk, "gtk_dialog_get_type") else { return; };
+                    let Ok(is_a): Result<unsafe extern "C" fn(Ptr, usize) -> c_int, _> = tf(gobject, "g_type_check_instance_is_a") else { return; };
+                    // Snapshot the GList before emitting responses that destroy windows.
+                    let mut list = Vec::new();
+                    let mut node = windows(application);
+                    while !node.is_null() {
+                        list.push((*node).data);
+                        node = (*node).next;
+                    }
+                    let count = list.len();
+                    if kind == "output-dismiss" {
+                        let dt = dialog_type();
+                        if let Ok(api) = OutputFormLib::load() {
+                            for window in list {
+                                if window != win && is_a(window, dt) != 0 {
+                                    (api.response)(window, -7);
+                                }
+                            }
+                        }
+                    }
+                    eprintln!("mdglass-script: output windows {count}");
                 });
-                match outcome {
-                    Ok(()) => eprintln!("mdglass-script: {kind} {arg} ok"),
-                    Err(e) => {
-                        eprintln!("mdglass-script: {kind} FAILED: {e}");
-                        output_message(application, "Output failed", &e);
-                    }
-                }
-            }) { output_message(application, "Output failed", "Unexpected scripted output failure."); }
-        }
-        "pdf-async" | "pdf-cancel" | "pdf-ui" => {
-            let application = (*app()).app;
-            if !output_guard(|| {
-                let outcome = snapshot_output().and_then(|mut request| {
-                    start_pdf_worker(&mut request, Path::new(arg).to_path_buf(), kind == "pdf-cancel", kind != "pdf-ui")
-                });
-                match outcome {
-                    Ok(()) => eprintln!("mdglass-script: {kind} started {arg}"),
-                    Err(e) => {
-                        eprintln!("mdglass-script: {kind} FAILED: {e}");
-                        output_message(application, "PDF export failed", &e);
-                    }
-                }
-            }) { output_message(application, "PDF export failed", "Could not start scripted PDF export."); }
-        }
-        "output-windows" | "output-dismiss" => {
-            // Exercise real, non-scripted result windows and their Close response.
-            #[repr(C)]
-            struct List { data: Ptr, next: *mut List, prev: *mut List }
-            let _ = output_guard(|| {
-                let gtk = dlopen(c"libgtk-4.so.1".as_ptr(), RTLD_LAZY | RTLD_GLOBAL);
-                let windows: unsafe extern "C" fn(Ptr) -> *mut List = tf(gtk, "gtk_application_get_windows").unwrap();
-                let mut node = windows((*app()).app);
-                let mut count = 0;
-                while !node.is_null() {
-                    let window = (*node).data;
-                    node = (*node).next;
-                    count += 1;
-                    if kind == "output-dismiss" && window != win {
-                        if let Ok(api) = OutputFormLib::load() { (api.response)(window, -7); }
-                    }
-                }
-                eprintln!("mdglass-script: output windows {count}");
-            });
-        }
-        "output-response" => {
-            if !OUTPUT_FORM.is_null() {
-                let dialog = (*OUTPUT_FORM).dialog;
-                let response = (*OUTPUT_FORM).api.response;
-                response(dialog, if arg == "accept" { -3 } else { -6 });
             }
-        }
-        "shot" => {
-            if !snapshot_png(arg) && SHOT_RETRIES < 10 {
-                SHOT_RETRIES += 1;
-                SCRIPT_POS -= 1; // no frame drawn yet: try again next tick
-            } else {
-                SHOT_RETRIES = 0;
+            "output-response" => {
+                let form = OUTPUT_FORM.with(Cell::get);
+                if !form.is_null() {
+                    let dialog = (*form).dialog;
+                    let response = (*form).api.response;
+                    response(dialog, if arg == "accept" { -3 } else { -6 });
+                }
             }
+            "shot" => {
+                let retries = SHOT_RETRIES.with(Cell::get);
+                if !snapshot_png(arg) && retries < 10 {
+                    SHOT_RETRIES.with(|c| c.set(retries + 1));
+                    SCRIPT_POS.with(|c| c.set(pos)); // no frame drawn yet: try again next tick
+                } else {
+                    SHOT_RETRIES.with(|c| c.set(0));
+                }
+            }
+            "quit" => {
+                if document_open() { (l().gtk_window_close)(win); }
+                keep = 0;
+            }
+            "close" => { (l().gtk_window_close)(win); }
+            _ => eprintln!("mdglass-script: unknown step {step}"),
         }
-        "quit" => {
-            if document_open() { (l().gtk_window_close)(win); }
-            return 0;
-        }
-        "close" => { (l().gtk_window_close)(win); }
-        _ => eprintln!("mdglass-script: unknown step {step}"),
-    }
-    1
+    });
+    keep
 }
 
 // ----------------------------------------------------------------- run ---
@@ -3219,15 +3389,14 @@ pub fn run(files: Vec<String>, content: Option<String>) -> Result<(), String> {
     if LIB.set(lib).is_err() {
         return Err("gui::run called twice".into());
     }
-    if unsafe { (l().gtk_init_check)() } == 0
-    {
+    if unsafe { (l().gtk_init_check)() } == 0 {
         return Err("no GNOME display available (need a Wayland or X11 session)".into());
     }
     let app = unsafe { (l().adw_application_new)(c"io.github.hpn777.MdGlass".as_ptr(), NON_UNIQUE) };
     if app.is_null() {
         return Err("cannot create Adwaita application".into());
     }
-    let boxed = Box::new(App {
+    let state = App {
         closed: false,
         output_settings: std::rc::Rc::new(std::cell::RefCell::new(crate::output::Settings::default())),
         app,
@@ -3244,10 +3413,11 @@ pub fn run(files: Vec<String>, content: Option<String>) -> Result<(), String> {
         css: std::ptr::null_mut(),
         zoom: 1.0,
         mono_px: 0.0,
-        files,
+        files: files.into_iter().map(PathBuf::from).collect(),
         idx: 0,
         content,
         mtime: None,
+        first_load_tries: 0,
         src_cache: None,
         budget: 120,
         ptags: HashMap::new(),
@@ -3271,11 +3441,16 @@ pub fn run(files: Vec<String>, content: Option<String>) -> Result<(), String> {
         seen_count: 0,
         status_shown: false,
         find_shown: false,
-    });
+    };
+    APP.with(|cell| *cell.borrow_mut() = Some(state));
     unsafe {
-        APP = Box::into_raw(boxed);
         connect(app, "activate", cbptr::<unsafe extern "C" fn(Ptr, Ptr)>(on_activate));
         let rc = (l().g_application_run)(app, 0, std::ptr::null_mut());
+        // Release App GObjects and cached pixbufs cleanly on shutdown.
+        APP.with(|cell| {
+            let _ = cell.borrow_mut().take();
+        });
+        (l().g_object_unref)(app);
         if rc == 0 {
             Ok(())
         } else {

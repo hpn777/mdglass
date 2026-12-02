@@ -6,7 +6,7 @@ renderer). Fails on any GTK warning/critical, crash, or wrong find count.
 Also decodes the screenshots (tests/pngread.py, stdlib-only) and asserts the
 numeric grid/diagram/quote/prose invariants of docs/rendering-quality-plan.md.
 usage: gui_smoke.py path/to/mdglass   (skips with exit 0 if gtk4-broadwayd is absent)"""
-import os, shutil, subprocess, sys, tempfile, threading, time
+import os, shutil, socket, subprocess, sys, tempfile, threading, time
 from collections import Counter
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -17,17 +17,38 @@ if not shutil.which("gtk4-broadwayd"):
     print("skip gui checks: gtk4-broadwayd not installed")
     sys.exit(0)
 
-DISPLAY = ":31"
 work = tempfile.mkdtemp(prefix="mdglass-gui-")
-broadway = subprocess.Popen(["gtk4-broadwayd", DISPLAY], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-time.sleep(0.8)
+runtime = os.path.join(work, "runtime")
+os.makedirs(runtime, mode=0o700, exist_ok=True)
+with socket.socket() as sock:
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+DISPLAY = f":{port}"
+broadway_env = dict(os.environ, XDG_RUNTIME_DIR=runtime)
+broadway = subprocess.Popen(
+    ["gtk4-broadwayd", "--address=127.0.0.1", f"--port={port}", DISPLAY],
+    env=broadway_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+)
+deadline = time.monotonic() + 5.0
+while time.monotonic() < deadline:
+    if broadway.poll() is not None:
+        raise RuntimeError(f"gtk4-broadwayd exited early with {broadway.returncode}")
+    sock_path = os.path.join(runtime, f"broadway{port + 1}.socket")
+    if os.path.exists(sock_path):
+        break
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.1):
+            break
+    except OSError:
+        time.sleep(0.05)
 failures = 0
 
 def run(args, script, stdin=None, timeout=40, scheme=None, env_extra=None):
     env = dict(os.environ, GDK_BACKEND="broadway", BROADWAY_DISPLAY=DISPLAY,
+               XDG_RUNTIME_DIR=runtime,
                MDGLASS_GUI_SCRIPT=script,
-               # portals of the host session are not needed and may be slow
-               ADW_DISABLE_PORTAL="1", GDK_DEBUG="no-portals")
+               # portals and host gvfsd of the host session are not needed and may be slow
+               ADW_DISABLE_PORTAL="1", GDK_DEBUG="no-portals", GIO_USE_VFS="local")
     if scheme:  # pin light/dark so pixel checks do not depend on the host theme
         env["ADW_DEBUG_COLOR_SCHEME"] = scheme
     if env_extra:
@@ -574,13 +595,27 @@ fn main() {}
     open(live, "w").write("# one\n")
     def edit():
         time.sleep(2.5)
-        open(live, "w").write("# two\n\nchanged\n")
-    threading.Thread(target=edit).start()
+        if os.path.isdir(work):
+            open(live, "w").write("# two\n\nchanged\n")
+    editor = threading.Thread(target=edit)
+    editor.start()
     noop = ";".join(["action:zoom-reset"] * 7)
     rc, err = run([live], f"{noop};quit")
+    editor.join(timeout=5)
     check("live reload survives an edit on disk", rc == 0 and not gtk_noise(err), err[-400:])
+
+    # Verify case-insensitive search (SEARCH_FLAGS must include CASE_INSENSITIVE = 4).
+    ci_doc = p("ci.md")
+    open(ci_doc, "w").write("Alpha beta alpha ALPHA\n")
+    rc, err = run([ci_doc], "action:find;find:ALPHA;quit")
+    check("find is case-insensitive", rc == 0 and '"1 of 3"' in err and not gtk_noise(err), err[-400:])
 finally:
     broadway.terminate()
+    try:
+        broadway.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        broadway.kill()
+        broadway.wait()
     shutil.rmtree(work, ignore_errors=True)
 
 print("\nall gui checks passed" if not failures else f"\n{failures} gui check(s) failed")

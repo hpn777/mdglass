@@ -69,7 +69,9 @@ fn progress_bar(line: &str) -> bool {
 /// pixels find cannot see), a false negative just keeps today's text block.
 /// `lines` arrive already `to_ascii`-translated (the render path does that).
 pub fn looks_like_art(lines: &[String]) -> bool {
-    if lines.len() < 2 || lines.len() > 48 || lines.iter().any(|l| l.len() > 140 || l.contains('\t'))
+    if lines.len() < 2
+        || lines.len() > 48
+        || lines.iter().any(|l| l.chars().count() > 140 || l.contains('\t'))
     {
         return false;
     }
@@ -87,15 +89,16 @@ pub fn looks_like_art(lines: &[String]) -> bool {
     if lines.iter().any(|l| progress_bar(l)) {
         return false;
     }
+    let flat = to_ascii(&all);
+    let flat_lines: Vec<&str> = flat.lines().collect();
     // psql/mysql/RST grid tables: `| a | b |` rows. They ARE boxes, but
     // their content is data, and a picture of data cannot be searched or
     // copied, so text wins whenever multi-column rows carry the block
-    let rows = lines.iter().filter(|l| l.matches('|').count() >= 3).count();
-    if rows >= 3 && rows * 2 >= lines.len() {
+    let rows = flat_lines.iter().filter(|l| l.matches('|').count() >= 3).count();
+    if rows >= 3 && rows * 2 >= flat_lines.len() {
         return false;
     }
-    let flat = to_ascii(&all);
-    let boxy = flat.lines().any(|l| {
+    let boxy = flat_lines.iter().any(|l| {
         let b = l.as_bytes();
         b.iter().enumerate().any(|(i, c)| {
             *c == b'+'
@@ -115,7 +118,7 @@ pub fn looks_like_art(lines: &[String]) -> bool {
     // printables: `<`/`>` count only as arrow heads, i.e. touching a RUN of
     // at least two rule chars (`-->` yes, `a <= b` no), so comparison
     // operators never qualify
-    let art_lines = lines
+    let art_lines = flat_lines
         .iter()
         .filter(|l| {
             let b: Vec<char> = l.chars().collect();
@@ -136,7 +139,7 @@ pub fn looks_like_art(lines: &[String]) -> bool {
             art >= 2 && art * 3 > solid
         })
         .count();
-    (boxy || arrow) && art_lines * 2 >= lines.len()
+    (boxy || arrow) && art_lines * 2 >= flat_lines.len()
 }
 
 /// Pin aasvg's palette to the current theme before rasterizing. librsvg
@@ -255,14 +258,17 @@ fn mmdr_once(text: &str, theme: Option<&str>, deadline: std::time::Duration) -> 
         Ok(c) => c,
         Err(_) => return Attempt::Dead,
     };
-    // close stdin even when the write fails
+    // Write stdin and drain stdout on separate helper threads BEFORE waiting:
+    // fits() allows up to 200 KB (> Linux 64 KB pipe buffer), so writing stdin
+    // synchronously would deadlock if the child writes stdout before draining
+    // stdin, and would bypass the deadline if the child hangs without reading.
+    let started = std::time::Instant::now();
     if let Some(mut si) = child.stdin.take() {
-        let _ = si.write_all(text.as_bytes());
+        let input = text.as_bytes().to_vec();
+        std::thread::spawn(move || {
+            let _ = si.write_all(&input);
+        });
     }
-    // drain stdout on a helper thread: a child writing more than a pipe
-    // buffer deadlocks against a parent that only waits. The thread posts
-    // over a channel so the UI thread can cap how long it waits for the
-    // last pipe writer to close, even after mmdr itself has exited.
     let mut out = match child.stdout.take() {
         Some(o) => o,
         None => {
@@ -285,7 +291,6 @@ fn mmdr_once(text: &str, theme: Option<&str>, deadline: std::time::Duration) -> 
         }
         let _ = tx.send(buf);
     });
-    let started = std::time::Instant::now();
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
@@ -425,9 +430,9 @@ mod tests {
         let mut fences: Vec<(String, String)> = Vec::new();
         let mut open: Option<(String, String)> = None;
         for line in doc.lines() {
-            if line.starts_with("```") {
+            if let Some(rest) = line.strip_prefix("```") {
                 match open.take() {
-                    None => open = Some((line[3..].trim().to_string(), String::new())),
+                    None => open = Some((rest.trim().to_string(), String::new())),
                     Some(f) => fences.push(f),
                 }
             } else if let Some((_, body)) = open.as_mut() {
@@ -448,10 +453,10 @@ mod tests {
         }
         // the five mermaid diagrams parse with the built-in engine, in
         // both palettes
-        for i in 2..7 {
-            assert_eq!(fences[i].0, "mermaid", "block {i} info string");
+        for (i, (lang, body)) in fences.iter().enumerate().take(7).skip(2) {
+            assert_eq!(lang, "mermaid", "block {i} info string");
             for dark in [true, false] {
-                assert!(engine_svg("mermaid", &fences[i].1, dark).is_some(), "mermaid block {i} must render (dark={dark})");
+                assert!(engine_svg("mermaid", body, dark).is_some(), "mermaid block {i} must render (dark={dark})");
             }
         }
         // the grid table is the deliberate rejection: it stays searchable text

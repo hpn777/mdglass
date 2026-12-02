@@ -2,14 +2,23 @@
 name = "mdglass"
 version = "0.1.0"
 edition = "2021"
-description = "Super fast, minimal terminal markdown viewer"
+rust-version = "1.83"
+description = "Fast Markdown viewer for the terminal and GNOME desktop with diagrams, printing, and PDF export"
+readme = "README.md"
 license = "MIT"
 repository = "https://github.com/hpn777/mdglass"
+keywords = ["markdown", "viewer", "pager", "gtk4", "gnome"]
+categories = ["command-line-utilities", "gui"]
+
+[features]
+# Enables the MDGLASS_GUI_SCRIPT automation hook used by tests/gui_smoke.py
+# and tests/output_gui_smoke.py. Disabled in production release builds.
+gui-test-hooks = []
 
 [dependencies]
 termion = "4"
-# GUI diagram engines (docs/diagram-engine-options.md): ASCII art -> vector SVG,
-# and a native Mermaid renderer. Both are pure Rust, both fail soft.
+# Built-in diagram engines: ASCII art -> vector SVG and a native Mermaid
+# renderer. Both are pure Rust and fail soft to source code.
 aasvg = "1"
 mermaid-rs-renderer = { version = "=0.3.1", default-features = false }
 

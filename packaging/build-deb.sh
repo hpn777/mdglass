@@ -8,7 +8,13 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 VERSION="$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)"
-REVISION="${DEB_REVISION:-$(dpkg-parsechangelog -S Version | sed 's/.*-//')}"
+DEB_FULL="$(dpkg-parsechangelog -S Version)"
+DEB_UPSTREAM="${DEB_FULL%-*}"
+if [ "$VERSION" != "$DEB_UPSTREAM" ]; then
+    echo "build-deb: Cargo.toml version ($VERSION) != debian/changelog upstream ($DEB_UPSTREAM)" >&2
+    exit 1
+fi
+REVISION="${DEB_REVISION:-${DEB_FULL##*-}}"
 ARCH="$(dpkg --print-architecture)"
 MAINTAINER="${MAINTAINER:-Rafal Okninski <hpn777@gmail.com>}"
 PKG="mdglass_${VERSION}-${REVISION}_${ARCH}"
@@ -48,27 +54,33 @@ install -Dm644 packaging/mdglass-terminal.desktop "$ROOT/usr/share/applications/
 # Shared-library dependencies, computed from the binary
 mkdir -p "$WORK/shlibs/debian"
 printf 'Source: mdglass\n\nPackage: mdglass\nArchitecture: any\n' > "$WORK/shlibs/debian/control"
-DEPENDS="$(cd "$WORK/shlibs" && dpkg-shlibdeps -O "$ROOT/usr/bin/mdglass" 2>/dev/null | sed -n 's/^shlibs:Depends=//p')"
+SHLIBS_OUT="$(cd "$WORK/shlibs" && dpkg-shlibdeps -O "$ROOT/usr/bin/mdglass")"
+DEPENDS="$(printf '%s\n' "$SHLIBS_OUT" | sed -n 's/^shlibs:Depends=//p')"
 [ -n "$DEPENDS" ] || { echo "build-deb: dpkg-shlibdeps found no dependencies" >&2; exit 1; }
 
 mkdir -p "$ROOT/DEBIAN"
-# Recommends: the GUI loads GTK4/libadwaita at runtime (dlopen), so
-# dpkg-shlibdeps cannot see them
+# Recommends: the GUI/PDF stack loads libraries at runtime (dlopen), so
+# dpkg-shlibdeps cannot see them. librsvg2-common supplies the gdk-pixbuf SVG loader.
 cat > "$ROOT/DEBIAN/control" <<EOF
 Package: mdglass
 Version: ${VERSION}-${REVISION}
 Architecture: ${ARCH}
 Maintainer: ${MAINTAINER}
+Homepage: https://github.com/hpn777/mdglass
 Installed-Size: $(du -sk --exclude=DEBIAN "$ROOT" | cut -f1)
 Depends: ${DEPENDS}
-Recommends: libgtk-4-1, libadwaita-1-0, libcairo2, libpango-1.0-0, libpangocairo-1.0-0, librsvg2-2, fonts-dejavu-core
+Recommends: libgtk-4-1, libadwaita-1-0, libcairo2, libpango-1.0-0, libpangocairo-1.0-0, librsvg2-2, librsvg2-common, fonts-dejavu-core
 Section: text
 Priority: optional
-Description: super fast markdown viewer: terminal pager + GNOME preview
+Description: fast markdown viewer: terminal pager and GNOME preview
  mdglass renders markdown in the terminal with colors, tables, highlighted
- code blocks and clickable links, in a built-in less-style pager with search;
- piped output is plain, word-wrapped text. mdglass --gui opens a native GNOME
- (GTK4/libadwaita) preview window with find, zoom and live reload.
+ code blocks, Mermaid box art and clickable links in a built-in less-style
+ pager with search; piped output is plain, word-wrapped text. mdglass --gui
+ opens a native GNOME (GTK4/libadwaita) preview window with vector diagrams,
+ find, zoom, live reload, native printing and paginated PDF export.
+ .
+ The GNOME and PDF libraries are loaded at runtime, so the terminal viewer
+ works without them.
 EOF
 (cd "$ROOT" && find usr -type f -exec md5sum {} + | sort -k2) > "$ROOT/DEBIAN/md5sums"
 chmod 644 "$ROOT/DEBIAN/control" "$ROOT/DEBIAN/md5sums"

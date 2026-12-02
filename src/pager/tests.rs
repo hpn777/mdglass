@@ -244,3 +244,38 @@ fn multiple_files() {
     assert!(feed(&mut p, b"q"));
     assert!(!feed(&mut p, b"q"), "q on the last file exits");
 }
+
+#[test]
+fn rerender_anchor_on_second_visible_row_does_not_underflow() {
+    // Line 0 of viewport is blank, line 1 is unique: old_i > old_top used to underflow.
+    let mut doc = String::new();
+    for i in 0..30 {
+        doc.push_str(&format!("\npara {i} unique\n"));
+    }
+    let mut p = pager(&[&doc], 10);
+    // Find a blank line in the middle of the rendered view so d.top is blank and d.top+1 is unique.
+    let blank_idx = p.docs[0].plain.iter().enumerate().skip(10).find(|(_, l)| l.trim().is_empty()).unwrap().0;
+    p.docs[0].top = blank_idx;
+    p.resize(80, 10);
+    assert!(p.docs[0].top > 0, "anchor must stay near viewport, not jump to 0");
+}
+
+#[test]
+fn plain_pager_status_line_emits_no_sgr_escapes() {
+    let files = vec![("doc.md".to_string(), "hello world".to_string())];
+    let mut p = Pager::new(&files, false, true, false, 60, 10);
+    assert!(!p.status_line().contains('\x1b'));
+    p.msg = Some("notice".into());
+    assert!(!p.status_line().contains('\x1b'));
+}
+
+#[test]
+fn trailing_incomplete_detects_split_escapes() {
+    assert_eq!(trailing_incomplete(b"\x1b"), 1);
+    assert_eq!(trailing_incomplete(b"\x1b["), 2);
+    assert_eq!(trailing_incomplete(b"\x1b[1;"), 4);
+    assert_eq!(trailing_incomplete(b"\x1b[B"), 0);
+    assert_eq!(trailing_incomplete(b"abc\x1b["), 2);
+    assert_eq!(trailing_incomplete(&[0xe2, 0x80]), 2);
+    assert_eq!(trailing_incomplete("—".as_bytes()), 0);
+}

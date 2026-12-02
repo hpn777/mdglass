@@ -1,6 +1,13 @@
 name: Flatpak
 on: [push, pull_request]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: flatpak-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -9,11 +16,11 @@ jobs:
       options: --privileged
     steps:
       - uses: actions/checkout@v4
-      - uses: flathub-infra/flatpak-github-actions/flatpak-builder@master
+      - uses: flathub-infra/flatpak-github-actions/flatpak-builder@v6
         with:
           bundle: mdglass.flatpak
           manifest-path: packaging/flatpak/io.github.hpn777.MdGlass.json
-          cache-key: flatpak-builder-${{ github.sha }}
+          cache-key: flatpak-builder-${{ hashFiles('Cargo.lock', 'packaging/flatpak/io.github.hpn777.MdGlass.json') }}
 
   lint:
     runs-on: ubuntu-latest
